@@ -16,6 +16,8 @@ from clixz.rules import (
     IGNORABLE_IDS,
     LINT_IDS,
     LINT_RULES,
+    UNIT_RULES,
+    LintRules,
     Policy,
     load_policy,
     parse_ignores,
@@ -28,7 +30,7 @@ class LintFileTests(unittest.TestCase):
     def test_an_empty_file_changes_nothing(self) -> None:
         issues: list[str] = []
         rules = parse_lint({}, issues)
-        self.assertEqual({r.id: r.level for r in LINT_RULES}, rules.levels)
+        self.assertEqual({r.id: r.level for r in LINT_RULES + UNIT_RULES}, rules.levels)
         self.assertEqual([], issues)
 
     def test_a_level_can_be_raised(self) -> None:
@@ -118,6 +120,60 @@ class IgnoreFileTests(unittest.TestCase):
         issues: list[str] = []
         self.assertEqual((), parse_ignores(yaml.safe_load(template("ignore.yaml")), issues))
         self.assertEqual([], issues)
+
+
+class UnitRulesTests(unittest.TestCase):
+    def test_levels_default(self) -> None:
+        rules = LintRules()
+        self.assertEqual("error", rules.level("unit-exec-outside"))
+        self.assertEqual("info", rules.level("unit-stray"))
+        self.assertEqual("info", rules.level("unit-exec-bit"))
+        for spec in UNIT_RULES:
+            self.assertEqual(spec.level, rules.level(spec.id))
+            self.assertIn(spec.id, IGNORABLE_IDS)
+
+    def test_lint_yaml_can_lower_a_unit_rule(self) -> None:
+        issues: list[str] = []
+        rules = parse_lint({"rules": {"unit-dropin": "off"}}, issues)
+        self.assertEqual("off", rules.level("unit-dropin"))
+        self.assertEqual([], issues)
+
+    def test_unit_ignore_entry(self) -> None:
+        issues: list[str] = []
+        [entry] = parse_ignores(
+            {"ignore": [{"unit": "boxyz-*", "rules": ["unit-dropin"], "reason": "r"}]}, issues)
+        self.assertEqual([], issues)
+        self.assertEqual("boxyz-*", entry.unit)
+        self.assertIsNone(entry.service)
+        self.assertTrue(entry.matches_unit("boxyz-collect", "unit-dropin"))
+        self.assertFalse(entry.matches_unit("boxyz-collect", "unit-failed"))
+        self.assertFalse(entry.matches("boxyz-collect", "unit-dropin"))
+        self.assertIsNone(Policy(ignores=(entry,)).ignored("boxyz-collect", "unit-dropin"))
+
+    def test_service_entry_never_matches_a_unit(self) -> None:
+        [entry] = parse_ignores(
+            {"ignore": [{"service": "apps/*", "rules": ["no-user"], "reason": "r"}]}, [])
+        self.assertFalse(entry.matches_unit("apps/x", "no-user"))
+
+    def test_entry_with_both_service_and_unit_is_reported(self) -> None:
+        issues: list[str] = []
+        out = parse_ignores({"ignore": [{"service": "apps/x", "unit": "u", "rules": ["no-user"],
+                                         "reason": "r"}]}, issues)
+        self.assertEqual((), out)
+        self.assertTrue(any("both" in i for i in issues), issues)
+
+    def test_unit_rule_on_service_entry_is_reported(self) -> None:
+        issues: list[str] = []
+        out = parse_ignores({"ignore": [{"service": "apps/x", "rules": ["unit-dropin"],
+                                         "reason": "r"}]}, issues)
+        self.assertEqual((), out)
+        self.assertTrue(any("unit-dropin" in i for i in issues), issues)
+
+    def test_service_rule_on_unit_entry_is_reported(self) -> None:
+        issues: list[str] = []
+        out = parse_ignores({"ignore": [{"unit": "u", "rules": ["no-user"], "reason": "r"}]}, issues)
+        self.assertEqual((), out)
+        self.assertTrue(any("no-user" in i for i in issues), issues)
 
 
 class LoadTests(unittest.TestCase):

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from clixz import inspectd, runtime
-from clixz.config import parse_config, validate_config
+from clixz import daemon, inspectd, runtime
+from clixz.config import Config, UnitsConfig, parse_config, validate_config
 from clixz.docker_api import DockerClient, NotFound, demux
 from clixz.hoststat import host_status
+from clixz.unitlogs import LogsRefused, unit_logs
 
 SECRET = "hunter2-very-secret-passphrase"
 TOKEN = "s3cr3t-cmd-token"
@@ -234,6 +238,144 @@ class InspectTests(unittest.TestCase):
         raw = _frame(1, "\x1b[36mclient_secret\x1b[0m=Zq81notInEnv\n")
         answer = self.ask(FakeDocker(logs=raw), cmd="container-logs", name="atuin")
         self.assertEqual(["client_secret=[masqué]"], answer["lines"])
+
+
+class UnitLogsTests(unittest.TestCase):
+    """``unit-logs``: the journal of a host unit, only for a descriptor that says ``logs: true``."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = Config(root_dir=Path("/srv/docker"), categories={}, units=UnitsConfig(dir=self.root))
+        self.run_ = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b"", stderr=b""))
+
+    def unit(self, logs: str | None = "true", name: str = "x") -> None:
+        folder = self.root / name
+        folder.mkdir()
+        (folder / "x.service").write_text("[Service]\nExecStart=/bin/true\n")
+        (folder / "x.timer").write_text("[Timer]\n")
+        extra = f"logs: {logs}\n" if logs is not None else ""
+        (folder / "unit.yaml").write_text(
+            f"name: {name}\nkind: timer\nunits: [x.service, x.timer]\n{extra}")
+
+    def call(self, name: object = "x", **kw) -> dict:
+        return unit_logs(self.config, name, run=self.run_, **kw)
+
+    def test_argv(self) -> None:
+        self.unit()
+        self.run_.return_value = subprocess.CompletedProcess([], 0, stdout=b"a\nb\n", stderr=b"")
+        answer = self.call(tail=50, since=3600)
+        self.assertEqual(["/usr/bin/journalctl", "-u", "x.service", "-u", "x.timer", "-n", "50",
+                          "--since", "-3600s", "-o", "short-iso", "--no-pager", "-q"],
+                         self.run_.call_args.args[0])
+        kwargs = self.run_.call_args.kwargs
+        self.assertFalse(kwargs.get("shell", False))
+        self.assertEqual(30, kwargs["timeout"])
+        self.assertEqual({"LC_ALL": "C", "PATH": "/usr/bin:/bin", "SYSTEMD_COLORS": "0",
+                          "SYSTEMD_PAGER": ""}, kwargs["env"])
+        self.assertEqual(("x", ["x.service", "x.timer"], 50, 3600, ["a", "b"]),
+                         (answer["name"], answer["units"], answer["tail"], answer["since"], answer["lines"]))
+        self.call()
+        argv = self.run_.call_args.args[0]
+        self.assertNotIn("--since", argv)
+        self.assertEqual(str(runtime.DEFAULT_TAIL), argv[argv.index("-n") + 1])
+
+    def test_refused_without_logs_true(self) -> None:
+        for logs in ("false", '"yes"', None):
+            with self.subTest(logs=logs):
+                self.unit(logs, name="x")
+                with self.assertRaises(LogsRefused) as ctx:
+                    self.call()
+                self.assertIn("logs: true", str(ctx.exception))
+                # The configured units.dir, not a hard-coded /opt/units.
+                self.assertIn(f"{self.root}/x/unit.yaml", str(ctx.exception))
+                self.assertNotIn("/opt/units", str(ctx.exception))
+                shutil.rmtree(self.root / "x")
+        self.run_.assert_not_called()
+
+    def test_refused_bad_input(self) -> None:
+        self.unit()
+        for kw in ({"name": "../x"}, {"name": True}, {"name": None}, {"name": "X"}, {"tail": True},
+                   {"tail": 0}, {"tail": 1001}, {"tail": "5"}, {"since": True}, {"since": 0},
+                   {"since": runtime.MAX_SINCE + 1}, {"since": 1.5}):
+            with self.subTest(kw=kw), self.assertRaises(LogsRefused):
+                self.call(**({"name": "x"} | kw))
+        self.run_.assert_not_called()
+
+    def test_refused_unknown_unit(self) -> None:
+        with self.assertRaises(LogsRefused):
+            self.call("nope")
+        self.run_.assert_not_called()
+
+    def test_refused_symlinked_descriptor(self) -> None:
+        self.unit()
+        real = self.root / "x" / "unit.yaml"
+        elsewhere = self.root / "elsewhere.yaml"
+        real.rename(elsewhere)
+        real.symlink_to(elsewhere)
+        with self.assertRaises(LogsRefused):
+            self.call()
+        self.run_.assert_not_called()
+
+    def test_refused_symlinked_folder(self) -> None:
+        self.unit(name="real")
+        (self.root / "x").symlink_to(self.root / "real")
+        with self.assertRaises(LogsRefused):
+            self.call()
+        self.run_.assert_not_called()
+
+    def test_journal_failures_say_nothing_of_the_output(self) -> None:
+        self.unit()
+        for outcome in (subprocess.CompletedProcess([], 1, stdout=b"SECRET-OUT", stderr=b"SECRET-ERR"),
+                        subprocess.TimeoutExpired("journalctl", 30, output=b"SECRET-OUT"),
+                        FileNotFoundError("SECRET-PATH"), PermissionError("SECRET-PATH")):
+            with self.subTest(outcome=type(outcome).__name__):
+                run = mock.Mock(side_effect=outcome) if isinstance(outcome, Exception) \
+                    else mock.Mock(return_value=outcome)
+                with self.assertRaises(LogsRefused) as ctx:
+                    unit_logs(self.config, "x", run=run)
+                self.assertIn("journal unavailable", str(ctx.exception))
+                self.assertNotIn("SECRET", str(ctx.exception))
+
+    def test_output_masked_and_bounded(self) -> None:
+        self.unit()
+        jwt = "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl"
+        out = f"ok \x1b[31mpass\x1b[0mword=hunter22xx\nBearer {jwt}\n{'z' * 3000}\nlast\x07\n"
+        self.run_.return_value = subprocess.CompletedProcess([], 0, stdout=out.encode(), stderr=b"")
+        answer = self.call()
+        text = "\n".join(answer["lines"])
+        for leaked in ("hunter22xx", jwt, "\x1b", "\x07"):
+            self.assertNotIn(leaked, text)
+        self.assertEqual(["ok password=[masqué]"], answer["lines"][:1])
+        self.assertEqual(runtime.MAX_LINE, len(answer["lines"][2]))
+        self.assertEqual(4, answer["count"])
+        self.assertFalse(answer["truncated"])
+
+    def test_undecodable_bytes_are_replaced(self) -> None:
+        self.unit()
+        self.run_.return_value = subprocess.CompletedProcess([], 0, stdout=b"caf\xe9\n", stderr=b"")
+        self.assertEqual(["caf�"], self.call()["lines"])
+        self.assertNotIn("text", self.run_.call_args.kwargs)
+
+    def test_handle_unit_logs(self) -> None:
+        self.unit()
+        with mock.patch.object(inspectd, "DockerClient", side_effect=AssertionError("no dockerd")), \
+                mock.patch("clixz.unitlogs.subprocess.run", self.run_):
+            answer = inspectd.handle(b'{"cmd":"unit-logs","name":"x"}', self.config)
+            self.assertTrue(answer["ok"], answer)
+            self.assertEqual("x", answer["name"])
+            refused = inspectd.handle(b'{"cmd":"unit-logs","name":"../x"}', self.config)
+            self.assertFalse(refused["ok"])
+            self.unit("false", name="closed")
+            refused = inspectd.handle(b'{"cmd":"unit-logs","name":"closed"}', self.config)
+            self.assertFalse(refused["ok"])
+            self.assertIn("logs: true", refused["error"])
+
+    def test_inspect_unit_has_journal_group(self) -> None:
+        config = parse_config(_CONFIG)
+        text = daemon.render_units(config)["clixz-inspect@.service"]
+        self.assertIn("SupplementaryGroups=docker systemd-journal", text)
 
 
 class RedactorTests(unittest.TestCase):

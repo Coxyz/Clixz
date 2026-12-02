@@ -13,8 +13,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from _tempunits import allow_temp_units_dir
 from clixz import plans
-from clixz.config import parse_config
+from clixz.config import UnitsConfig, parse_config
 from clixz.komodo import KomodoError
 from clixz.plans import PlanError, Request
 from clixz.rules import Ignore, Policy, load_policy
@@ -101,6 +102,33 @@ class RequestTests(unittest.TestCase):
 
     def test_unknown_keys_are_ignored(self) -> None:
         self.assertEqual("fix", Request.from_dict({"action": "fix", "cmd": "plan"}).action)
+
+    def test_unit_fix_request(self) -> None:
+        request = Request.from_dict({"action": "unit-fix", "unit": "boxyz-collect"})
+        self.assertEqual(("unit-fix", "boxyz-collect", None), (request.action, request.unit, request.service))
+        self.assertIsNone(Request.from_dict({"action": "unit-fix"}).unit)   # every unit
+        for raw in ({"action": "unit-fix", "unit": "boxyz-collect", "service": "apps/x"},
+                    {"action": "unit-fix", "service": "apps/x"},
+                    {"action": "unit-fix", "unit": "../x"},
+                    {"action": "unit-fix", "unit": "/opt/units/x"},
+                    {"action": "unit-fix", "unit": True},
+                    {"action": "unit-fix", "unit": 7},
+                    {"action": "unit-fix", "unit": "x" * 65},
+                    {"action": "unit-fix", "unit": "x\n"},    # `$` alone would let it through
+                    {"action": "fix", "unit": "boxyz-collect"},
+                    {"action": "rm", "service": "apps/x", "unit": "boxyz-collect"},
+                    {"action": "unit-fix", "unit": "x", "compose": COMPOSE}):
+            with self.assertRaises(PlanError, msg=repr(raw)):
+                Request.from_dict(raw)
+
+    def test_other_requests_keep_their_fingerprint_without_unit(self) -> None:
+        # The dict a 2.6 'fix' plan was fingerprinted over: adding 'unit' must not change it.
+        self.assertEqual({"action": "fix", "service": "apps/demo", "compose": None,
+                          "service_yaml": None, "stack": None},
+                         Request.from_dict({"action": "fix", "service": "apps/demo"}).to_dict())
+        self.assertEqual({"action": "unit-fix", "service": None, "compose": None, "service_yaml": None,
+                          "stack": None, "unit": "x"},
+                         Request.from_dict({"action": "unit-fix", "unit": "x"}).to_dict())
 
 
 class NewTests(PlanTestCase):
@@ -193,6 +221,11 @@ class EditTests(PlanTestCase):
         plan = plans.compute(self.config, self.request(action="edit", service="demo",
                                                        compose=COMPOSE + "# x\n"))
         self.assertTrue(any("Ambiguous" in b for b in plan.blocked), plan.blocked)
+
+    def test_an_unknown_service_blocks_with_the_whole_message(self) -> None:
+        plan = plans.compute(self.config, self.request(action="edit", service="apps/nope",
+                                                       compose=COMPOSE))
+        self.assertEqual(["No such service: apps/nope"], plan.blocked)
 
     def test_a_symlinked_file_is_never_written_through(self) -> None:
         svc = self.existing()
@@ -366,6 +399,138 @@ class KomodoStepTests(PlanTestCase):
         self.assertTrue(any("unreachable" in w for w in outcome.warnings), outcome.warnings)
 
 
+def _exec(path: str) -> str:
+    """One ExecStart block in the `systemctl show` format (see tests/test_unitsys.py)."""
+    return (f"{{ path={path} ; argv[]={path} ; ignore_errors=no ; start_time=[n/a] ; "
+            "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+
+
+class FakeSystemd:
+    """`systemctl show` from per-unit dicts (the pattern of tests/test_units.py)."""
+
+    def __init__(self, props: dict[str, dict[str, str]]) -> None:
+        self.props = props
+
+    def show(self, unit: str, props) -> dict[str, str]:
+        known = self.props.get(unit, {"Id": unit, "LoadState": "not-found"})
+        return {k: v for k, v in known.items() if k in props}
+
+
+class UnitFixPlanTests(PlanTestCase):
+    """unit-fix: owners, modes and ACLs under units.dir, computed and applied by root."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        allow_temp_units_dir(self)
+        self.acl_paths: set[str] = set()
+        for target in ("clixz.units.has_extended_acl", "clixz.unitaudit.has_extended_acl"):
+            patcher = mock.patch(target, side_effect=lambda p: str(p) in self.acl_paths)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.units = self.base / "units"
+        self.units.mkdir()
+        self.folder = self.units / "x"
+        self.folder.mkdir()
+        (self.folder / "x.service").write_text("[Unit]\n")
+        (self.folder / "unit.yaml").write_text("name: x\nkind: daemon\nunits:\n  - x.service\n")
+        self.script = self.folder / "run.sh"
+        self.script.write_text("#!/bin/sh\n")
+        for path, mode in ((self.units, 0o755), (self.folder, 0o755), (self.script, 0o775),
+                           (self.folder / "x.service", 0o644), (self.folder / "unit.yaml", 0o644)):
+            os.chmod(path, mode)
+        st = os.stat(self.folder)
+        owner = f"{pwd.getpwuid(st.st_uid).pw_name}:{grp.getgrgid(st.st_gid).gr_name}"
+        self.config = dataclasses.replace(self.config, units=UnitsConfig(dir=self.units, owner=owner))
+        self.fake = FakeSystemd({"x.service": {
+            "Id": "x.service", "LoadState": "loaded", "ActiveState": "active", "Result": "success",
+            "UnitFileState": "enabled", "ExecStart": _exec(str(self.script))}})
+        # compute() and apply() build their own Systemctl: the same fake answers both.
+        patcher = mock.patch("clixz.plans.Systemctl", return_value=self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def plan(self, unit: str | None = "x") -> plans.Plan:
+        raw = {"action": "unit-fix"} | ({"unit": unit} if unit is not None else {})
+        return plans.compute(self.config, Request.from_dict(raw))
+
+    def test_plan_commands(self) -> None:
+        plan = self.plan()
+        self.assertEqual([], plan.blocked)
+        self.assertEqual(("unit-fix", "unit x"), (plan.action, plan.target))
+        self.assertEqual([["chmod", "0755", str(self.script)]], plan.commands)
+        self.assertEqual(0o775, self.script.stat().st_mode & 0o777)   # nothing written
+        self.assertTrue(plan.fingerprint)
+
+    def test_all_units_includes_the_units_dir_and_stays_inside_it(self) -> None:
+        os.chmod(self.units, 0o775)
+        with mock.patch("clixz.unitaudit.stray") as stray:
+            plan = self.plan(None)
+        stray.assert_not_called()   # no dpkg in a root plan: a stray finding carries no fix
+        self.assertEqual("all units", plan.target)
+        self.assertIn(["chmod", "0755", str(self.units)], plan.commands)
+        self.assertIn(["chmod", "0755", str(self.script)], plan.commands)
+        base = str(self.units)
+        for command in plan.commands:
+            self.assertTrue(command[-1] == base or command[-1].startswith(base + "/"), command)
+
+    def test_acl_before_chmod(self) -> None:
+        self.acl_paths.add(str(self.script))
+        self.assertEqual([["setfacl", "-b", str(self.script)], ["chmod", "0755", str(self.script)]],
+                         self.plan().commands)
+
+    def test_nothing_to_fix_blocked(self) -> None:
+        os.chmod(self.script, 0o755)
+        plan = self.plan()
+        self.assertEqual(["nothing to fix"], plan.blocked)
+        with self.assertRaises(PlanError):
+            plans.save(self.config, plan, origin="mcp")
+
+    def test_an_unknown_unit_is_blocked_not_raised(self) -> None:
+        plan = self.plan("nope")
+        # The KeyError's own message, whole: no quote stripped off its end.
+        self.assertEqual(["Unknown unit 'nope'"], plan.blocked)
+        self.assertEqual([], plan.commands)
+
+    def test_an_accepted_deviation_is_not_fixed(self) -> None:
+        policy = Policy(lint=self.config.policy.lint,
+                        ignores=(Ignore(None, ("unit-mode",), "group edits it", unit="x"),))
+        self.config = dataclasses.replace(self.config, policy=policy)
+        self.assertEqual(["nothing to fix"], self.plan().blocked)
+
+    def test_apply_fixes_through_the_closed_list(self) -> None:
+        stored = plans.save(self.config, self.plan(), origin="mcp")
+        with mock.patch("clixz.plans.apply_unit_fixes", wraps=plans.apply_unit_fixes) as executor:
+            outcome = plans.apply(self.config, stored.id)
+        executor.assert_called_once()
+        self.assertTrue(outcome.ok, outcome.failed)
+        self.assertEqual([["chmod", "0755", str(self.script)]], outcome.executed)
+        self.assertEqual(0o755, self.script.stat().st_mode & 0o777)
+
+    def test_apply_refuses_changed_disk(self) -> None:
+        stored = plans.save(self.config, self.plan(), origin="mcp")
+        os.chmod(self.folder / "unit.yaml", 0o664)   # a new drift: the fresh commands differ
+        with self.assertRaises(PlanError) as caught:
+            plans.apply(self.config, stored.id)
+        self.assertIn("changed", str(caught.exception))
+        self.assertEqual(0o775, self.script.stat().st_mode & 0o777)
+        self.assertEqual(0o664, (self.folder / "unit.yaml").stat().st_mode & 0o777)
+
+    def test_apply_recomputes_commands(self) -> None:
+        victim = self.base / "passwd"
+        victim.write_text("root:x:0:0\n")
+        os.chmod(victim, 0o600)
+        stored = plans.save(self.config, self.plan(), origin="mcp")
+        path = self.config.state.plans_dir / f"{stored.id}.json"
+        raw = json.loads(path.read_text())
+        raw["commands"] = [["chmod", "0777", str(victim)], ["chown", "nobody:nogroup", str(victim)]]
+        path.write_text(json.dumps(raw))
+        outcome = plans.apply(self.config, stored.id)
+        self.assertTrue(outcome.ok, outcome.failed)
+        self.assertEqual([["chmod", "0755", str(self.script)]], outcome.executed)
+        self.assertEqual(0o600, victim.stat().st_mode & 0o777)
+        self.assertEqual("root:x:0:0\n", victim.read_text())
+
+
 IGNORE_BASE = (
     "# accepted on this host\n"
     "ignore:\n"
@@ -437,6 +602,40 @@ class IgnorePlanTests(PlanTestCase):
         self.assertIn("apps/other", " ".join(plan.blocked))
         with self.assertRaises(PlanError):
             plans.save(self.config, plan, origin="mcp")
+
+    def test_accepting_audit_error_rule_is_blocked(self) -> None:
+        # owner/mode/symlink/missing-dir are errors of the permission audit, not of lint.yaml.
+        for rule in ("owner", "mode", "symlink", "missing-dir"):
+            plan = self.plan(self.with_entry("apps/other", rule))
+            self.assertIn(rule, " ".join(plan.blocked), rule)
+            # Not "an error in lint.yaml": these rules are not in lint.yaml at all.
+            self.assertIn("an error-level rule (lint.yaml or a permission/unit rule)",
+                          " ".join(plan.blocked), rule)
+            self.assertNotIn("an error in lint.yaml", " ".join(plan.blocked), rule)
+
+    def with_unit_entry(self, unit: str, rules: str) -> str:
+        return IGNORE_BASE + (f"  - unit: {unit}\n    rules: [{rules}]\n    reason: looked at\n")
+
+    def test_accepting_unit_error_rule_is_blocked(self) -> None:
+        plan = self.plan(self.with_unit_entry("boxyz-collect", "unit-exec-outside"))
+        self.assertIn("unit-exec-outside", " ".join(plan.blocked))
+        self.assertIn("unit:boxyz-collect", " ".join(plan.blocked))
+
+    def test_accepting_unit_warn_rule_is_planned(self) -> None:
+        plan = self.plan(self.with_unit_entry("boxyz-collect", "unit-dropin"))
+        self.assertEqual([], plan.blocked)
+        self.assertEqual([], plan.warnings)  # a unit entry is not a "matches no service" typo
+
+    def test_unit_error_rule_lowered_in_lint_yaml_is_planned(self) -> None:
+        (self.etc / "lint.yaml").write_text("rules:\n  unit-exec-outside: warn\n", encoding="utf-8")
+        self.reload()
+        self.assertEqual([], self.plan(self.with_unit_entry("x", "unit-exec-outside")).blocked)
+
+    def test_existing_error_acceptance_kept(self) -> None:
+        self.ignore.write_text(self.with_entry("apps/other", "owner"), encoding="utf-8")
+        self.reload()
+        text = self.with_entry("apps/other", "owner", "reworded")
+        self.assertEqual([], self.plan(text).blocked)
 
     def test_widening_an_accepted_error_with_a_glob_is_blocked(self) -> None:
         plan = self.plan(IGNORE_BASE.replace("service: apps/demo", "service: apps/*"))

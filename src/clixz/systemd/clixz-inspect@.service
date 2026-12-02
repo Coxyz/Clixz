@@ -1,13 +1,14 @@
 # Installed by `sudo clixz daemon install` from the clixz package.
 [Unit]
-Description=clixz-inspect: one read of the running containers for clixz-mcpd
+Description=clixz-inspect: one read of the running containers or a unit journal for clixz-mcpd
 CollectMode=inactive-or-failed
 
 [Service]
 # One request on stdin, one answer on stdout; both are the connection. It reads
 # dockerd in GET only, filters what it read (no environment value, no command
 # line), and gives logs only for the services listed in config.yaml's
-# docker.logs. Every field of the request is checked again here.
+# docker.logs. It also reads a host unit's journal, only for a unit whose
+# unit.yaml says `logs: true`. Every field of the request is checked again here.
 ExecStart=/usr/local/bin/clixz-inspect
 StandardInput=socket
 StandardOutput=socket
@@ -20,7 +21,10 @@ Environment=PYTHONUNBUFFERED=1
 # GET only in the code. A dynamic account rather than root: it reads none of
 # root's files (/etc/shadow, the .env, komodo.yaml) and owns nothing.
 DynamicUser=yes
-SupplementaryGroups=docker
+# systemd-journal lets journalctl read the host journal for `unit-logs`, and
+# only for a unit whose unit.yaml says `logs: true` (checked again in the
+# process). It reads the whole journal: the opt-in is code, not a permission.
+SupplementaryGroups=docker systemd-journal
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

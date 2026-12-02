@@ -50,14 +50,24 @@ class RenderTests(unittest.TestCase):
     def test_the_gateway_restarts_whenever_it_exits(self) -> None:
         self.assertIn("Restart=always", self.units["clixz-mcpd.service"])
 
-    def test_the_applier_writes_only_the_tree_the_state_the_manifest_and_ignore(self) -> None:
+    def test_the_applier_writes_only_the_tree_the_state_the_manifest_ignore_and_units(self) -> None:
         # ignore.yaml is the one file of /etc/clixz an (ignore) plan writes;
-        # config.yaml and lint.yaml stay read-only.
+        # config.yaml and lint.yaml stay read-only. The units dir (2.7) is for
+        # unit-fix: owners and modes only, enforced by unitfix, not by systemd.
         lines = [line for line in self.units["clixz-apply@.service"].splitlines()
                  if line.startswith("ReadWritePaths=")]
         self.assertEqual([f"ReadWritePaths=/srv/docker {self.base / 'state'} "
-                          f"-{self.base / 'etc' / 'manifest.json'} -/etc/clixz/ignore.yaml"],
+                          f"-{self.base / 'etc' / 'manifest.json'} -/etc/clixz/ignore.yaml "
+                          "-/opt/units"],
                          lines)
+
+    def test_apply_unit_can_write_units_dir(self) -> None:
+        # "-": a host without /opt/units still starts clixz-apply.
+        [line] = [line for line in self.units["clixz-apply@.service"].splitlines()
+                  if line.startswith("ReadWritePaths=")]
+        self.assertIn("-/opt/units", line.split())
+        # Nothing else of the host becomes writable for it: not /etc/systemd/system.
+        self.assertNotIn("/etc/systemd", line)
 
     def test_the_applier_socket_is_only_for_the_gateway(self) -> None:
         socket_unit = self.units["clixz-apply.socket"]
@@ -71,11 +81,13 @@ class RenderTests(unittest.TestCase):
                      "SocketMode=0660", "Accept=yes"):
             self.assertIn(line, socket_unit)
 
-    def test_the_inspector_holds_the_docker_group_and_nothing_else(self) -> None:
+    def test_the_inspector_holds_the_docker_and_journal_groups_and_nothing_else(self) -> None:
         # The docker socket is root whatever else is removed: no capability, no
         # writable path, no network, and not root's own files (dynamic account).
+        # systemd-journal (2.7, unit-logs) is the only group added, to read the journal.
         lines = self.units["clixz-inspect@.service"].splitlines()
-        for line in ("DynamicUser=yes", "SupplementaryGroups=docker", "CapabilityBoundingSet=",
+        for line in ("DynamicUser=yes", "SupplementaryGroups=docker systemd-journal",
+                     "CapabilityBoundingSet=",
                      "NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateNetwork=yes",
                      "RestrictAddressFamilies=AF_UNIX"):
             self.assertIn(line, lines)

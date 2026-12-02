@@ -29,7 +29,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from . import __version__
+from . import __version__, runtime, unitview
 from . import compose as compose_mod
 from . import daemon as daemon_mod
 from . import mcpd as mcpd_mod
@@ -68,8 +68,14 @@ from .policy import (
     resolve_service,
     unknown_category_dirs,
 )
+from .runtime import clean
 from .system import CommandExecutionError, missing_bins, owner_ids
 from .todo import OPEN_STATES, STATES, TodoError, TodoStore
+from .unitaudit import audit_units, unit_status
+from .unitfix import apply_unit_fixes
+from .unitlogs import LogsRefused, unit_logs
+from .units import UNIT_NAME_RE, UnitDir, discover, resolve_unit
+from .unitsys import Systemctl
 from .upgrade import (
     UMASK,
     installed_version,
@@ -110,6 +116,9 @@ app.add_typer(todo_app, name="todo", rich_help_panel=TODO)
 daemon_app = typer.Typer(help="clixz's own units: the MCP gateway and the root applier.",
                          no_args_is_help=True)
 app.add_typer(daemon_app, name="daemon", rich_help_panel=ITSELF)
+unit_app = typer.Typer(help="Host units under /opt/units (outside Docker): read, check, fix their rights.",
+                       no_args_is_help=True)
+app.add_typer(unit_app, name="unit", rich_help_panel=INSPECT)
 
 console = Console()
 err = Console(stderr=True)
@@ -407,6 +416,9 @@ def check_cmd(
     lint_errors = lint_levels["error"]
     ignored = (sum(len(r.ignored) for r in reports)
                + sum(len(fs) for fs in lint_ignored.values()))
+    # The whole host only: a service or a category says what to look at, and units are neither.
+    units = _units_check(None) if not service and not category else None
+    unit_errors = units["summary"]["errors"] if units else 0
 
     if json_out:
         emit({
@@ -429,8 +441,9 @@ def check_cmd(
             "summary": {"errors": errors, "warnings": warns, "lint_errors": lint_errors,
                         "lint_warnings": lint_levels["warn"],
                         "lint_infos": lint_levels["info"], "ignored": ignored},
+            **({"units": units} if units is not None else {}),
         })
-        raise typer.Exit(code=1 if (errors or raw_issues) else 0)
+        raise typer.Exit(code=1 if (errors or raw_issues or unit_errors) else 0)
 
     if raw_issues:
         console.print("[bold red]Config[/bold red]")
@@ -459,13 +472,24 @@ def check_cmd(
             _print_ignored(report, service_ignored)
 
     for path in stray:
-        console.print(f"[yellow]![/yellow] {path} is not a declared category")
+        console.print(f"[yellow]![/yellow] {escape(str(path))} is not a declared category")
 
+    if units is not None:
+        console.print("\n[bold]Units[/bold]")
+        _print_unit_reports(units, verbose=verbose)
+
+    unit_line = ""
+    if units is not None:
+        totals = units["summary"]
+        unit_line = (f"\n[dim]  units        {totals['errors']} error(s), {totals['warnings']} "
+                     f"warning(s), {totals['infos']} info[/dim]")
+        ignored += totals["ignored"]
     console.print(
         f"\n[dim]{len(reports)} target(s)[/dim]\n"
         f"[dim]  permissions  {errors} error(s), {warns} warning(s)[/dim]\n"
         f"[dim]  compose      {lint_errors} error(s), {lint_levels['warn']} warning(s), "
         f"{lint_levels['info']} info[/dim]"
+        + unit_line
         + (f"\n[dim]  ignored      {ignored}"
            + ("" if verbose else " (--verbose to list them)") + "[/dim]"
            if ignored else "")
@@ -473,10 +497,12 @@ def check_cmd(
     unreadable = sum(1 for r in reports for f in r.findings if f.rule == "unreadable")
     for hint in check_hints(unreadable=unreadable, others=errors - unreadable):
         console.print(f"[dim]{escape(hint)}[/dim]")
+    if units is not None and _unit_fixable(units):
+        console.print("[dim]Run `sudo clixz unit fix` to repair the unit owners, modes and ACLs.[/dim]")
     if raw_issues:
         console.print("[dim]The config problems listed at the top are not fixed by "
                       "`clixz fix`: edit the file they name.[/dim]")
-    raise typer.Exit(code=1 if (errors or raw_issues) else 0)
+    raise typer.Exit(code=1 if (errors or raw_issues or unit_errors) else 0)
 
 
 @app.command("exposed", rich_help_panel=INSPECT)
@@ -561,10 +587,15 @@ def rules_cmd(
              "summary": spec.summary}
             for rule, spec in defaults.items()
         ],
+        "unit_rules": [
+            {"id": r.id, "level": policy.lint.level(r.id), "default": r.level, "summary": r.summary}
+            for r in rules_mod.UNIT_RULES
+        ],
         "ignorable_only": [{"id": r.id, "summary": r.summary} for r in rules_mod.AUDIT_RULES],
         "mounts": {"critical": list(policy.lint.critical),
                    "critical_if_writable": list(policy.lint.critical_if_writable)},
-        "ignore": [{"service": i.service, "rules": list(i.rules), "reason": i.reason}
+        "ignore": [{"service": i.service, "rules": list(i.rules), "reason": i.reason,
+                    **({"unit": i.unit} if i.unit is not None else {})}
                    for i in policy.ignores],
         "issues": list(policy.issues),
     }
@@ -585,6 +616,18 @@ def rules_cmd(
         table.add_row(row["id"], shown, escape(row["summary"]))
     console.print(table)
 
+    table = Table(box=None, pad_edge=False, title="Unit rules", title_justify="left")
+    for column in ("RULE", "LEVEL", "WHAT IT FLAGS"):
+        table.add_column(column)
+    for row in payload["unit_rules"]:
+        level = row["level"]
+        shown = f"[{_LINT_STYLE.get(level, 'dim')}]{level}[/]"
+        if level != row["default"]:
+            shown += f" [dim](default {row['default']})[/dim]"
+        table.add_row(row["id"], shown, escape(row["summary"]))
+    console.print()
+    console.print(table)
+
     table = Table(box=None, pad_edge=False, title="Permission findings (ignorable only)",
                   title_justify="left")
     for column in ("RULE", "WHAT IT FLAGS"):
@@ -599,7 +642,8 @@ def rules_cmd(
     if not policy.ignores:
         console.print("  [dim]nothing[/dim]")
     for entry in policy.ignores:
-        console.print(f"  {escape(entry.service)}  {', '.join(entry.rules)}  "
+        subject = entry.service if entry.service is not None else f"unit:{entry.unit}"
+        console.print(f"  {escape(subject)}  {', '.join(entry.rules)}  "
                       f"[dim]— {escape(entry.reason)}[/dim]")
 
     console.print()
@@ -612,6 +656,251 @@ def rules_cmd(
                   "`clixz rules --edit-ignore` accepts a finding.[/dim]")
 
 
+# ─── host units (2.7) ────────────────────────────────────────────────────────
+#
+# The JSON of ls/show/status/check is what the MCP tools return (clixz-mcpd runs these verbs
+# unprivileged): it is shaped, cleaned and bounded in ``unitview``. The rich output is rendered
+# from the same payloads, every dynamic string through escape().
+
+def _systemd():
+    return Systemctl()
+
+
+def _unit_name_or_exit(name: str) -> None:
+    """The regex alone, before anything touches a path or elevates."""
+    if not UNIT_NAME_RE.fullmatch(name):  # fullmatch: $ alone would let a trailing newline in
+        err.print(f"[red]ERROR[/red] invalid unit name: {escape(unitview.text(repr(name), 80))}")
+        raise typer.Exit(code=2)
+
+
+def _unit_or_exit(name: str) -> UnitDir:
+    _unit_name_or_exit(name)
+    try:
+        return resolve_unit(ctx.config, name)
+    except KeyError:
+        err.print(f"[red]ERROR[/red] Unknown unit '{escape(name)}' under "
+                  f"{escape(unitview.text(ctx.config.units.dir, unitview.MAX_PATH))}")
+        raise typer.Exit(code=2)
+
+
+def _units_check(name: Optional[str]) -> dict:
+    """The ``unit check`` payload: one unit, or every unit plus the host-wide report (strays included).
+
+    A missing units dir still gets the host-wide report: with no unit folder to list nothing, and
+    its own audit has nothing to look at, but home-made units outside it (``unit-stray``) matter
+    most then. The note says why the unit list is empty.
+    """
+    note = None
+    if name is None:
+        note = unitview.missing_dir_note(ctx.config)
+    else:
+        _unit_or_exit(name)
+    reports = audit_units(ctx.config, _systemd(), name, include_stray=name is None)
+    return unitview.check_payload(reports, note)
+
+
+def _unit_fixable(payload: dict) -> bool:
+    return any(f["fix"] for r in payload["units"] for f in r["findings"])
+
+
+def _print_unit_reports(payload: dict, *, verbose: bool) -> None:
+    for report in payload["units"]:
+        name = report["name"]
+        ignored = report["ignored"] if verbose else []
+        if not report["findings"] and not ignored:
+            if verbose and name:
+                console.print(f"[green]✓[/green] unit {escape(name)}")
+            continue
+        title = f"unit {name}" if name else f"{report['path']} (host)"
+        console.print(f"[bold]{escape(title)}[/bold]")
+        for f in report["findings"]:
+            style = _LINT_STYLE.get(f["level"], "dim")
+            gap = " [dim](not audited: not a deviation one can accept)[/dim]" if f["cannot_audit"] else ""
+            console.print(f"  [{style}]{f['level']:5}[/{style}] {escape(f['path'])} — "
+                          f"{escape(f['message'])} [dim]({f['rule']})[/dim]{gap}")
+        for f in ignored:
+            console.print(f"  [dim]ignored {escape(f['path'])} — {escape(f['message'])} ({f['rule']}) — "
+                          f"{escape(f['reason'])}[/dim]")
+        if report.get("truncated"):
+            console.print(f"  [dim]… {report['truncated']} more not listed[/dim]")
+    if payload.get("note"):
+        console.print(f"[dim]{escape(payload['note'])}[/dim]")
+
+
+@unit_app.command("ls")
+def unit_ls_cmd(json_out: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """Every unit: kind, state, last and next run (timers), restarts, findings per level."""
+    units, bare = discover(ctx.config)
+    systemd = _systemd()
+    reports = audit_units(ctx.config, systemd, include_stray=False) if units else []
+    statuses = {u.name: unit_status(u, systemd) for u in units}
+    payload = unitview.ls_payload(ctx.config, reports, statuses, bare)
+    if json_out:
+        return emit(payload)
+    table = Table(box=None, pad_edge=False)
+    for column in ("UNIT", "KIND", "STATE", "LAST RUN", "NEXT RUN", "RESTARTS", "FINDINGS"):
+        table.add_column(column, overflow="fold")
+    for row in payload["units"]:
+        counts = row["findings"]
+        style = _LINT_STYLE.get(row["worst"], "green")
+        table.add_row(escape(row["name"]), escape(row["kind"] or "—"), escape(row["state"]),
+                      escape(row["last_trigger"] or "—"), escape(row["next_trigger"] or "—"),
+                      escape(row["restarts"] or "—"),
+                      f"[{style}]{counts['error']} error, {counts['warn']} warn, {counts['info']} info[/]")
+    console.print(table)
+    for path in payload["without_descriptor"]:
+        console.print(f"[yellow]![/yellow] {escape(path)} has no valid unit.yaml: not a unit")
+    if payload.get("note"):
+        console.print(f"[dim]{escape(payload['note'])}[/dim]")
+    console.print(f"\n[dim]{len(payload['units'])} unit(s) in {escape(payload['dir'])}.[/dim]")
+
+
+@unit_app.command("show")
+def unit_show_cmd(name: Annotated[str, typer.Argument(help="Unit folder name.")],
+                  json_out: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """A unit's descriptor, its files (owner, mode, role) and its README."""
+    payload = unitview.show_payload(_unit_or_exit(name), _systemd())
+    if json_out:
+        return emit(payload)
+    console.print(f"[bold]unit {escape(payload['name'])}[/bold]  [dim]{escape(payload['path'])}[/dim]")
+    descriptor = payload["descriptor"] or {}
+    for key in ("kind", "description", "schedule", "units", "outputs", "used_by", "logs"):
+        value = descriptor.get(key)
+        shown = ", ".join(value) if isinstance(value, list) else str(value)
+        console.print(f"  {key:11} {escape(shown) if value not in (None, '', []) else '—'}")
+    for problem in payload["problems"]:
+        console.print(f"  [yellow]![/yellow] unit.yaml: {escape(problem)}")
+    table = Table(box=None, pad_edge=False, title="Files", title_justify="left")
+    for column in ("MODE", "OWNER", "ROLE", "PATH"):
+        table.add_column(column, overflow="fold")
+    for row in payload["files"]:
+        table.add_row(row["mode"], escape(row["owner"]), row["role"], escape(row["path"]))
+    console.print()
+    console.print(table)
+    if payload.get("files_truncated"):
+        console.print(f"  [dim]… only the first {unitview.MAX_FILES} entries are listed[/dim]")
+    if payload["readme"] is not None:
+        console.print("\n[bold]README.md[/bold]" + (" [dim](truncated)[/dim]"
+                                                     if payload["readme_truncated"] else ""))
+        console.print(escape(payload["readme"]), highlight=False)
+
+
+@unit_app.command("status")
+def unit_status_cmd(name: Annotated[str, typer.Argument(help="Unit folder name.")],
+                    json_out: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """What systemd says of each unit of the descriptor (a closed list of properties)."""
+    unit = _unit_or_exit(name)
+    payload = unitview.status_payload(unit.name, unit_status(unit, _systemd()))
+    if json_out:
+        return emit(payload)
+    if not payload["units"]:
+        console.print("[yellow]![/yellow] no valid unit.yaml: nothing to ask systemd about")
+    for row in payload["units"]:
+        console.print(f"[bold]{escape(row.get('unit', ''))}[/bold]")
+        for key, value in row.items():
+            if key != "unit":
+                # `linked` is a bool and `link` may be None; every other value is already text.
+                shown = ("yes" if value else "no") if isinstance(value, bool) else escape(value or "")
+                console.print(f"  {key:24} {shown or '—'}", highlight=False)
+
+
+@unit_app.command("check")
+def unit_check_cmd(
+    name: Annotated[Optional[str], typer.Argument(help="Unit folder name (default: every unit).")] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="List clean units and accepted "
+                                          "deviations too.")] = False,
+    json_out: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Audit the units: rights, Exec targets, systemd state. Exits 1 on an error-level finding."""
+    payload = _units_check(name)
+    code = 1 if payload["summary"]["errors"] else 0
+    if json_out:
+        emit(payload)
+        raise typer.Exit(code=code)
+    _print_unit_reports(payload, verbose=verbose)
+    totals = payload["summary"]
+    console.print(f"\n[dim]{totals['errors']} error(s), {totals['warnings']} warning(s), "
+                  f"{totals['infos']} info, {totals['ignored']} ignored[/dim]")
+    if _unit_fixable(payload):
+        console.print("[dim]Run `sudo clixz unit fix` to repair the owners, modes and ACLs.[/dim]")
+    raise typer.Exit(code=code)
+
+
+@unit_app.command("fix")
+def unit_fix_cmd(
+    name: Annotated[Optional[str], typer.Argument(help="Unit folder name (default: every unit).")] = None,
+    plan: Annotated[bool, typer.Option("--plan", help="Print the plan, write nothing.")] = False,
+    json_out: Annotated[bool, typer.Option("--json")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y")] = False,
+) -> None:
+    """Repair the owners, modes and ACLs of the units. Never touches a file's content."""
+    if name is not None:
+        _unit_or_exit(name)
+    target = f"unit {name}" if name else "all units"
+    # No stray search: its findings carry no fix (same as the MCP's unit-fix plan).
+    reports = audit_units(ctx.config, _systemd(), name, include_stray=False)
+    commands = order_fixes([f for r in reports for f in r.fixes])
+
+    if plan:
+        return _render_plan(commands, json_out=json_out, action="unit-fix", target=target)
+    if not commands:
+        if json_out:
+            return emit({"ok": True, "commands": [], "message": "nothing to fix"})
+        console.print("[green]✓[/green] Nothing to fix.")
+        return
+
+    ensure_root()
+    if not yes and not json_out:
+        _render_plan(commands, json_out=False, action="unit-fix", target=target)
+        if not typer.confirm("Apply?"):
+            raise typer.Exit(code=1)
+
+    # The closed-list executor: the same code clixz-apply runs for an MCP plan.
+    result = apply_unit_fixes(ctx.config, commands)
+    if json_out:
+        emit({"ok": not result.failed, "executed": result.executed,
+              "failed": [{"command": c, "error": e} for c, e in result.failed]})
+    else:
+        console.print(f"[green]✓[/green] {len(result.executed)} command(s) applied.")
+        for command, error in result.failed:
+            err.print(f"[red]✗[/red] {escape(clean(' '.join(command)))} — {escape(clean(error))}")
+    if result.failed:
+        raise typer.Exit(code=1)
+
+
+@unit_app.command("logs")
+def unit_logs_cmd(
+    name: Annotated[str, typer.Argument(help="Unit folder name.")],
+    tail: Annotated[Optional[int], typer.Option("--tail", "-n", help="Lines (default 200, at most 1000).")]
+    = None,
+    since: Annotated[Optional[int], typer.Option("--since", help="Only the last N minutes.")] = None,
+    json_out: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """A unit's journal, masked — only when its unit.yaml says `logs: true`. Needs root."""
+    _unit_name_or_exit(name)
+    # Checked here, in the operator's unit: unit_logs would refuse the seconds it receives.
+    max_minutes = runtime.MAX_SINCE // 60
+    if since is not None and not 1 <= since <= max_minutes:
+        err.print(f"[red]ERROR[/red] --since must be a whole number of minutes from 1 to {max_minutes}, "
+                  f"got {since}")
+        raise typer.Exit(code=1)
+    ensure_root()
+    try:
+        view = unit_logs(ctx.config, name, tail=tail, since=since * 60 if since is not None else None)
+    except LogsRefused as exc:
+        if json_out:
+            emit({"ok": False, "error": unitview.text(exc, unitview.MAX_MESSAGE)})
+        else:
+            err.print(f"[red]ERROR[/red] {escape(unitview.text(exc, unitview.MAX_MESSAGE))}")
+        raise typer.Exit(code=1)
+    if json_out:
+        return emit(view)
+    for line in view["lines"]:
+        console.print(escape(unitview.block(line)), highlight=False)
+    if view.get("truncated"):
+        console.print("[dim]… older lines cut to stay within the size limit[/dim]")
+
+
 # ─── write ───────────────────────────────────────────────────────────────────
 
 def _render_plan(commands: list[list[str]], *, json_out: bool, action: str,
@@ -619,9 +908,10 @@ def _render_plan(commands: list[list[str]], *, json_out: bool, action: str,
     if json_out:
         return emit({"plan": True, "action": action, "target": target,
                      "commands": commands})
-    console.print(f"[bold]Plan — {action} {target}[/bold]")
+    console.print(f"[bold]Plan — {action} {escape(clean(target))}[/bold]")
     for command in commands:
-        console.print(f"  {' '.join(command)}")
+        # Paths come from the disk: cleaned for the terminal (display only), escaped for rich.
+        console.print(f"  {escape(clean(' '.join(command)))}")
     console.print(f"\n[dim]{len(commands)} command(s). Nothing written.[/dim]")
 
 

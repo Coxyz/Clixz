@@ -21,11 +21,16 @@ Environment=PYTHONUNBUFFERED=1
 Environment=DOCKER_CONFIG=@STATE_DIR@/docker
 
 # What it may write: the service tree, its own state (plans, todo), the
-# manifest it refreshes and ignore.yaml, in place (an ignore plan, which never
-# accepts an error-level rule). Nothing else — not the config, not lint.yaml,
-# not the units: the rules that bound a plan stay out of reach.
+# manifest it refreshes, ignore.yaml, in place (an ignore plan, which never
+# accepts an error-level rule), and the host units dir (2.7, a unit-fix plan).
+# In the units dir it may change owners, modes and ACLs, never content: systemd
+# cannot grant chmod without write, so the code enforces it (clixz.unitfix: a
+# closed list of chown/chmod/setfacl -b, through O_NOFOLLOW descriptors, nothing
+# opened for writing). Nothing else — not the config, not lint.yaml, not
+# /etc/systemd: the rules that bound a plan stay out of reach. "-": a host
+# without the units dir still starts this service.
 ProtectSystem=strict
-ReadWritePaths=@ROOT_DIR@ @STATE_DIR@ -@MANIFEST@ -@IGNORE@
+ReadWritePaths=@ROOT_DIR@ @STATE_DIR@ -@MANIFEST@ -@IGNORE@ -@UNITS_DIR@
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectHome=yes

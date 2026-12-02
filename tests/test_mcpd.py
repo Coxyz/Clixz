@@ -18,6 +18,7 @@ from clixz.mcpd import (
     NAMED_PLAN_ACTIONS,
     READ_COMMANDS,
     RELAYED,
+    UNIT_READS,
     RequestError,
     access,
     build_argv,
@@ -60,6 +61,8 @@ class RelayRoutingTests(unittest.TestCase):
                 request |= {"compose": "services: {}\n", "service_yaml": "name: x\n"}
             if action == "ignore":
                 request = {"cmd": "plan", "action": "ignore", "ignore": "ignore: []\n"}
+            if action == "unit-fix":
+                request = {"cmd": "plan", "action": "unit-fix", "unit": "x"}
             kind, payload = route(request)
             self.assertEqual("relay", kind, action)
             self.assertEqual(request, payload)
@@ -233,7 +236,7 @@ class NamedPlanTests(unittest.TestCase):
 class AccessTests(unittest.TestCase):
     def test_every_verb_the_daemon_accepts_is_listed(self) -> None:
         listed = access()
-        self.assertEqual(list(READ_COMMANDS), [r["request"] for r in listed["read"]])
+        self.assertEqual([*READ_COMMANDS, *UNIT_READS], [r["request"] for r in listed["read"]])
         self.assertEqual(list(NAMED_PLAN_ACTIONS), [r["request"] for r in listed["plan"]])
         self.assertEqual([f"plan {a}" for a in APPLIED_ACTIONS] + list(RELAYED),
                          [r["request"] for r in listed["relay"]])
@@ -278,6 +281,73 @@ class InspectRoutingTests(unittest.TestCase):
         kind, answer = route({"cmd": "host"})
         self.assertEqual("local", kind)
         self.assertIn("memory", answer["host"])
+
+
+class UnitRoutingTests(unittest.TestCase):
+    """Host units: reads through the CLI, unit-fix to clixz-apply, unit-logs to clixz-inspect."""
+
+    BAD_NAMES = ("../x", True, 42, "A", "-x", "", "x\n", "a/b", ["x"], "x" * 65)
+
+    def test_reads_argv(self) -> None:
+        self.assertEqual(["unit", "ls", "--json"], build_argv({"cmd": "unit-ls"})[1:])
+        self.assertEqual(["unit", "show", "--json", "x"], build_argv({"cmd": "unit-show", "name": "x"})[1:])
+        self.assertEqual(["unit", "status", "--json", "x"],
+                         build_argv({"cmd": "unit-status", "name": "x"})[1:])
+        self.assertEqual(["unit", "check", "--json"], build_argv({"cmd": "unit-check"})[1:])
+        self.assertEqual(["unit", "check", "--json", "x", "--verbose"],
+                         build_argv({"cmd": "unit-check", "name": "x", "verbose": True})[1:])
+        self.assertEqual(["unit", "check", "--json"],
+                         build_argv({"cmd": "unit-check", "verbose": "--config x"})[1:])
+        for cmd in ("unit-show", "unit-status"):
+            with self.assertRaises(RequestError, msg=cmd):
+                build_argv({"cmd": cmd})
+
+    def test_name_must_be_str_and_match(self) -> None:
+        for bad in self.BAD_NAMES:
+            for cmd in ("unit-show", "unit-status", "unit-check", "unit-logs"):
+                with self.assertRaises(RequestError, msg=(cmd, bad)):
+                    route({"cmd": cmd, "name": bad})
+            with self.assertRaises(RequestError, msg=bad):
+                route({"cmd": "plan", "action": "unit-fix", "unit": bad})
+
+    def test_a_huge_bad_name_is_not_echoed_whole(self) -> None:
+        # The refusal goes back to the model: an echo of a megabyte name would flood it.
+        for bad in ("x" * 100_000, ["y"] * 100_000):
+            with self.assertRaises(RequestError) as ctx:
+                route({"cmd": "unit-show", "name": bad})
+            self.assertEqual(f"invalid unit name: {repr(bad)[:64]}", str(ctx.exception))
+
+    def test_unit_fix_relayed(self) -> None:
+        self.assertEqual(("relay", {"cmd": "plan", "action": "unit-fix", "unit": "x"}),
+                         route({"cmd": "plan", "action": "unit-fix", "unit": "x", "compose": "y",
+                                "argv": ["rm"]}))
+        self.assertEqual(("relay", {"cmd": "plan", "action": "unit-fix"}),
+                         route({"cmd": "plan", "action": "unit-fix"}))
+        for service in ("apps/x", None, 3):
+            with self.assertRaises(RequestError, msg=service):
+                route({"cmd": "plan", "action": "unit-fix", "unit": "x", "service": service})
+
+    def test_unit_logs_inspected(self) -> None:
+        self.assertEqual(("inspect", {"cmd": "unit-logs", "name": "x", "tail": 50, "since": 60}),
+                         route({"cmd": "unit-logs", "name": "x", "tail": 50, "since": 60, "follow": 1}))
+        self.assertEqual(("inspect", {"cmd": "unit-logs", "name": "x"}),
+                         route({"cmd": "unit-logs", "name": "x"}))
+        for extra in ({"tail": True}, {"since": True}, {"tail": 0}, {"since": -5}, {"tail": "5"}):
+            with self.assertRaises(RequestError, msg=extra):
+                route({"cmd": "unit-logs", "name": "x", **extra})
+        with self.assertRaises(RequestError):
+            route({"cmd": "unit-logs"})
+
+    def test_no_option_injection(self) -> None:
+        for cmd in ("unit-show", "unit-status", "unit-check"):
+            with self.assertRaises(RequestError, msg=cmd):
+                build_argv({"cmd": cmd, "name": "-x"})
+        argv = build_argv({"cmd": "unit-show", "name": "ok-1"})
+        self.assertEqual("ok-1", argv[-1])
+
+    def test_listed_for_the_operator(self) -> None:
+        self.assertIn("unit-logs", [r["request"] for r in access()["inspect"]])
+        self.assertIn("plan unit-fix", [r["request"] for r in access()["relay"]])
 
 
 class ValidationTests(unittest.TestCase):

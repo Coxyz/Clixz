@@ -81,8 +81,33 @@ AUDIT_RULES: tuple[RuleSpec, ...] = (
     RuleSpec("symlink", "error", "a path of the skeleton is a symbolic link (never followed)"),
 )
 
+# Host-unit findings (`clixz unit check`). Unlike the audit rules their level is
+# configurable in lint.yaml, so the ignore-plan guard sees the error ones.
+UNIT_RULES: tuple[RuleSpec, ...] = (
+    RuleSpec("unit-no-descriptor", "warn", "a unit directory without unit.yaml"),
+    RuleSpec("unit-descriptor", "warn", "unit.yaml is invalid"),
+    RuleSpec("unit-owner", "error", "owner differs from units.owner"),
+    RuleSpec("unit-mode", "error", "mode more permissive than the rule"),
+    RuleSpec("unit-exec-bit", "info", "executable file no Exec line targets"),
+    RuleSpec("unit-acl", "error", "extended POSIX ACL"),
+    RuleSpec("unit-symlink", "error", "a symbolic link in the unit directory (never followed)"),
+    RuleSpec("unit-exec-outside", "error", "an Exec line targets code outside the unit directory"),
+    RuleSpec("unit-exec-writable", "error", "an Exec target or a parent is writable by a non-root account"),
+    RuleSpec("unit-not-linked", "error", "the systemd unit file is not a link to the unit directory"),
+    RuleSpec("unit-not-enabled", "warn", "the unit is not enabled"),
+    RuleSpec("unit-not-loaded", "error", "the unit is not loaded"),
+    RuleSpec("unit-orphan", "error", "the unit runs but its file or link is gone (not-found)"),
+    RuleSpec("unit-dropin", "warn", "a drop-in overrides the unit"),
+    RuleSpec("unit-secret", "warn", "a variable or file name that suggests a secret"),
+    RuleSpec("unit-failed", "error", "the unit has failed"),
+    RuleSpec("unit-timer-late", "warn",
+             "an active timer that has not fired for 3 periods, or has no next run"),
+    RuleSpec("unit-stray", "info", "a home-made unit outside /opt/units"),
+)
+
 LINT_IDS = tuple(r.id for r in LINT_RULES)
-IGNORABLE_IDS = LINT_IDS + tuple(r.id for r in AUDIT_RULES)
+UNIT_IDS = tuple(r.id for r in UNIT_RULES)
+IGNORABLE_IDS = LINT_IDS + tuple(r.id for r in AUDIT_RULES) + UNIT_IDS
 
 # Host paths that hand over the machine however they are mounted. Read-only
 # changes nothing here: :ro on a socket still lets you talk to the daemon, and
@@ -103,7 +128,7 @@ DEFAULT_CRITICAL_IF_WRITABLE = ("/etc/clixz", "/etc/systemd", "/etc/sudoers", "/
 @dataclass(frozen=True)
 class LintRules:
     levels: dict[str, str] = field(
-        default_factory=lambda: {r.id: r.level for r in LINT_RULES})
+        default_factory=lambda: {r.id: r.level for r in LINT_RULES + UNIT_RULES})
     critical: tuple[str, ...] = DEFAULT_CRITICAL
     critical_if_writable: tuple[str, ...] = DEFAULT_CRITICAL_IF_WRITABLE
 
@@ -113,12 +138,18 @@ class LintRules:
 
 @dataclass(frozen=True)
 class Ignore:
-    service: str            # "category/service"; fnmatch globs allowed
+    service: str | None     # "category/service"; fnmatch globs allowed. Exactly one of service / unit.
     rules: tuple[str, ...]
     reason: str
+    unit: str | None = None  # a unit name; fnmatch globs allowed
 
     def matches(self, service: str, rule: str) -> bool:
-        return rule in self.rules and fnmatch.fnmatchcase(service, self.service)
+        return (self.service is not None and rule in self.rules
+                and fnmatch.fnmatchcase(service, self.service))
+
+    def matches_unit(self, unit: str, rule: str) -> bool:
+        return (self.unit is not None and rule in self.rules
+                and fnmatch.fnmatchcase(unit, self.unit))
 
 
 @dataclass(frozen=True)
@@ -162,7 +193,7 @@ def _path_list(raw: object, where: str, issues: list[str]) -> tuple[str, ...] | 
 
 
 def parse_lint(raw: dict, issues: list[str], name: str = LINT_FILE) -> LintRules:
-    levels = {r.id: r.level for r in LINT_RULES}
+    levels = {r.id: r.level for r in LINT_RULES + UNIT_RULES}
     rules = raw.get("rules") or {}
     if not isinstance(rules, dict):
         issues.append(f"{name}: 'rules' must be a mapping of rule id to level")
@@ -209,28 +240,46 @@ def parse_ignores(raw: dict, issues: list[str], name: str = IGNORE_FILE) -> tupl
             issues.append(f"{where} must be a mapping with service, rules and reason")
             continue
         service = entry.get("service")
+        unit = entry.get("unit")
         rules = entry.get("rules")
         reason = str(entry.get("reason") or "").strip()
-        if not isinstance(service, str) or not service.strip():
-            issues.append(f"{where} has no 'service'")
+        if service is not None and unit is not None:
+            issues.append(f"{where} has both 'service' and 'unit' — not applied")
             continue
+        if unit is not None:
+            subject, pattern, kind = "unit", unit, "unit"
+        else:
+            subject, pattern, kind = "service", service, "service"
+        if not isinstance(pattern, str) or not pattern.strip():
+            issues.append(f"{where} has no 'service' or 'unit'" if unit is None and service is None
+                          else f"{where} has an empty or invalid '{subject}'")
+            continue
+        pattern = pattern.strip()
         if isinstance(rules, str):
             rules = [rules]
         if not isinstance(rules, list) or not rules:
-            issues.append(f"{where} ({service}) has no 'rules'")
+            issues.append(f"{where} ({pattern}) has no 'rules'")
             continue
         unknown = [r for r in rules if r not in IGNORABLE_IDS]
         if unknown:
-            issues.append(f"{where} ({service}) names unknown rule(s): "
+            issues.append(f"{where} ({pattern}) names unknown rule(s): "
                           f"{', '.join(map(str, unknown))} (see `clixz rules`)")
+        # A unit rule only means something for a unit, a service rule for a
+        # service: a mismatch is a mistake, not something to apply half of.
+        wrong = [str(r) for r in rules if r in IGNORABLE_IDS and (r in UNIT_IDS) != (kind == "unit")]
+        if wrong:
+            issues.append(f"{where} ({pattern}) names rule(s) that do not apply to a {kind}: "
+                          f"{', '.join(wrong)} — not applied")
+            continue
         # An exception nobody can justify is one nobody will dare remove, so an
         # entry without a reason is reported and not applied.
         if not reason:
-            issues.append(f"{where} ({service}) has no 'reason' — not applied")
+            issues.append(f"{where} ({pattern}) has no 'reason' — not applied")
             continue
         known = tuple(str(r) for r in rules if r in IGNORABLE_IDS)
         if known:
-            out.append(Ignore(service=service.strip(), rules=known, reason=reason))
+            out.append(Ignore(service=pattern if kind == "service" else None, rules=known,
+                              reason=reason, unit=pattern if kind == "unit" else None))
     for key in raw:
         if key != "ignore":
             issues.append(f"{name}: unknown top-level key '{key}'")

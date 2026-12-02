@@ -63,6 +63,7 @@ def render_units(config: Config) -> dict[str, str]:
         "@STATE_DIR@": str(config.state.dir),
         "@MANIFEST@": str(config.resolved_manifest_path),
         "@IGNORE@": str((config.config_dir or DEFAULT_CONFIG_DIR) / IGNORE_FILE),
+        "@UNITS_DIR@": str(config.units.dir),
     }
     out = {}
     for name in UNITS:

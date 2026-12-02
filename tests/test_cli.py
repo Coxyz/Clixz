@@ -314,6 +314,390 @@ class UpgradeUpToDateTests(unittest.TestCase):
         self.assertIn("sudo clixz daemon install", result.output)
 
 
+def _exec_block(path: str) -> str:
+    """One Exec block in the `systemctl show` format (see tests/test_unitsys.py)."""
+    return (f"{{ path={path} ; argv[]={path} ; ignore_errors=no ; start_time=[n/a] ; "
+            "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+
+
+class FakeSystemd:
+    """`systemctl show` from per-unit dicts; only the requested properties come back, like the real one."""
+
+    def __init__(self, props: dict[str, dict[str, str]]) -> None:
+        self.props = props
+
+    def show(self, unit: str, props) -> dict[str, str]:
+        known = self.props.get(unit, {"Id": unit, "LoadState": "not-found", "ActiveState": "inactive"})
+        return {k: v for k, v in known.items() if k in props}
+
+
+class UnitCliTests(unittest.TestCase):
+    """`clixz unit …` and the units section of `clixz check`, on a temporary units dir.
+
+    systemd is a fake, and the audit's host paths (/etc/systemd/system, dpkg, /usr/local) are
+    pointed at the temporary tree: the CLI itself passes none of them.
+    """
+
+    def setUp(self) -> None:
+        import functools
+        from unittest import mock
+
+        from _tempunits import allow_temp_units_dir
+        from clixz import unitaudit
+
+        allow_temp_units_dir(self)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.units = self.base / "units"
+        self.units.mkdir()
+        self.etc = self.base / "systemd"
+        self.etc.mkdir()
+        tree = self.base / "tree"
+        (tree / "apps").mkdir(parents=True)
+        os.chmod(tree / "apps", 0o750)
+
+        folder = self.units / "x"
+        folder.mkdir()
+        (folder / "x.service").write_text("[Unit]\n")
+        os.symlink(folder / "x.service", self.etc / "x.service")
+        (folder / "run.sh").write_text("#!/bin/sh\n")
+        (folder / "unit.yaml").write_text(
+            'name: x\nkind: daemon\nunits:\n  - x.service\n'
+            'description: "keeps \\e[31mthings\\e[0m in line"\nschedule: always\n')
+        for path, mode in ((folder / "x.service", 0o644), (folder / "unit.yaml", 0o644),
+                           (folder / "run.sh", 0o755), (folder, 0o755), (self.units, 0o755)):
+            os.chmod(path, mode)
+        self.folder = folder
+        st = os.stat(folder)
+        owner = f"{pwd.getpwuid(st.st_uid).pw_name}:{grp.getgrgid(st.st_gid).gr_name}"
+
+        self.config = self.base / "etc" / "config.yaml"
+        self.config.parent.mkdir()
+        self.config.write_text(yaml.safe_dump({
+            "root_dir": str(tree),
+            "categories": {"apps": {"user": pwd.getpwuid(os.getuid()).pw_name,
+                                    "group": grp.getgrgid(os.getgid()).gr_name}},
+            "npm": {"database": None},
+            "state": {"dir": str(self.base / "state")},
+            "units": {"dir": str(self.units), "owner": owner},
+        }), encoding="utf-8")
+
+        self.fake = FakeSystemd({"x.service": {
+            "Id": "x.service", "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+            "Result": "success", "UnitFileState": "enabled", "DropInPaths": "", "NRestarts": "2",
+            "ExecStart": _exec_block(str(folder / "run.sh")), "Environment": "LANG=C",
+            "TimersMonotonic": "", "TimersCalendar": "",
+        }})
+        self.audit = mock.Mock(wraps=functools.partial(
+            unitaudit.audit_units, etc_dir=self.etc, root_ids=(st.st_uid, st.st_gid),
+            dpkg=lambda paths: set(paths), local_dirs=()))
+        acl = mock.Mock(return_value=False)
+        for target, value in (
+            ("clixz.units.has_extended_acl", acl),
+            ("clixz.unitaudit.has_extended_acl", acl),
+            ("clixz.cli.Systemctl", lambda: self.fake),
+            ("clixz.cli.audit_units", self.audit),
+        ):
+            patcher = mock.patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.runner = CliRunner()
+
+    def clixz(self, *args: str):
+        env = {"NO_COLOR": "1", "COLUMNS": "200", "CLIXZ_NO_SUDO": "1"}
+        return self.runner.invoke(app, ["-c", str(self.config), *args], env=env)
+
+    def json(self, *args: str) -> tuple[int, dict]:
+        result = self.clixz(*args, "--json")
+        try:
+            return result.exit_code, json.loads(result.stdout)
+        except json.JSONDecodeError:
+            self.fail(result.output)
+
+    def test_unit_ls_json(self) -> None:
+        (self.units / "junk").mkdir()
+        (self.units / "bad\x1b[31mname").mkdir()
+        code, payload = self.json("unit", "ls")
+        self.assertEqual(0, code)
+        self.assertEqual(str(self.units), payload["dir"])
+        [row] = payload["units"]
+        self.assertEqual(("x", "daemon", "active/running", "2"),
+                         (row["name"], row["kind"], row["state"], row["restarts"]))
+        self.assertEqual("keeps things in line", row["description"])
+        self.assertEqual({"error": 0, "warn": 0, "info": 0}, row["findings"])
+        self.assertIn(str(self.units / "junk"), payload["without_descriptor"])
+        self.assertIn(str(self.units / "badname"), payload["without_descriptor"])
+        self.assertNotIn("note", payload)
+        self.assertNotIn("\x1b", json.dumps(payload, ensure_ascii=False))
+
+    def test_unit_ls_missing_dir_note(self) -> None:
+        text = self.config.read_text().replace(str(self.units), str(self.base / "nowhere"))
+        self.config.write_text(text)
+        code, payload = self.json("unit", "ls")
+        self.assertEqual(0, code)
+        self.assertEqual([], payload["units"])
+        self.assertIn("does not exist", payload["note"])
+        self.assertEqual(0, self.clixz("unit", "ls").exit_code)
+
+    def test_unit_show_readme_bounded_and_cleaned(self) -> None:
+        (self.folder / "README.md").write_text("\x1b[31m" + "a" * (100 * 1024), encoding="utf-8")
+        code, payload = self.json("unit", "show", "x")
+        self.assertEqual(0, code)
+        self.assertLessEqual(len(payload["readme"].encode("utf-8")), 64 * 1024)
+        self.assertNotIn("\x1b", payload["readme"])
+        self.assertTrue(payload["readme_truncated"])
+        self.assertEqual("keeps things in line", payload["descriptor"]["description"])
+        roles = {Path(f["path"]).name: f["role"] for f in payload["files"]}
+        self.assertEqual("script", roles["run.sh"])
+        self.assertEqual("file", roles["unit.yaml"])
+        self.assertEqual("dir", roles["x"])
+        self.assertTrue(all(set(f) == {"path", "owner", "mode", "role"} for f in payload["files"]))
+        self.assertEqual("0755", next(f["mode"] for f in payload["files"] if f["role"] == "script"))
+
+    def test_unit_show_readme_symlink_is_not_followed(self) -> None:
+        secret = self.base / "secret.txt"
+        secret.write_text("TOP SECRET")
+        os.symlink(secret, self.folder / "README.md")
+        code, payload = self.json("unit", "show", "x")
+        self.assertEqual(0, code)
+        self.assertIsNone(payload["readme"])
+        self.assertNotIn("TOP SECRET", json.dumps(payload))
+        self.assertEqual("symlink", next(f["role"] for f in payload["files"]
+                                         if f["path"].endswith("README.md")))
+
+    def test_unit_show_and_status_refuse_bad_names(self) -> None:
+        for verb in ("show", "status", "check", "fix", "logs"):
+            result = self.clixz("unit", verb, "../etc")
+            self.assertEqual(2, result.exit_code, (verb, result.output))
+            self.assertIn("invalid unit name", result.output)
+        result = self.clixz("unit", "show", "nope")
+        self.assertEqual(2, result.exit_code)
+        self.assertIn("Unknown unit", result.output)
+
+    def test_unit_status_has_no_environment(self) -> None:
+        self.fake.props["x.service"]["Environment"] = "API_TOKEN=s3cr3t"
+        self.fake.props["x.service"]["FragmentPath"] = "/etc/x\x1b[2J.service"
+        code, payload = self.json("unit", "status", "x")
+        self.assertEqual(0, code)
+        self.assertEqual("x", payload["name"])
+        [row] = payload["units"]
+        self.assertEqual("active", row["ActiveState"])
+        self.assertEqual("/etc/x.service", row["FragmentPath"])
+        for result in (self.clixz("unit", "status", "x", "--json"), self.clixz("unit", "status", "x")):
+            self.assertNotIn("s3cr3t", result.output)
+            self.assertNotIn("Environment", result.output)
+
+    def test_unit_status_link(self) -> None:
+        from functools import partial
+        from unittest import mock
+
+        from clixz import unitaudit
+
+        status = partial(unitaudit.unit_status, etc_dir=self.etc)
+        with mock.patch("clixz.cli.unit_status", status):
+            link = self.etc / "x.service"
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            os.symlink(self.folder / "x.service", link)
+            code, payload = self.json("unit", "status", "x")
+            self.assertEqual(0, code)
+            [row] = payload["units"]
+            self.assertEqual(os.path.realpath(self.folder / "x.service"), row["link"])
+            self.assertIs(True, row["linked"])
+            self.assertIn("NextElapseUSecMonotonic", row)
+            text = self.clixz("unit", "status", "x")
+            self.assertEqual(0, text.exit_code, text.output)
+            self.assertIn("linked", text.output)
+            link.unlink()
+            link.write_text("[Unit]\n")  # a copy
+            code, payload = self.json("unit", "status", "x")
+            [row] = payload["units"]
+            self.assertIsNone(row["link"])
+            self.assertIs(False, row["linked"])
+            text = self.clixz("unit", "status", "x")
+            self.assertEqual(0, text.exit_code, text.output)
+
+    def test_unit_check_exit_codes(self) -> None:
+        clean = self.clixz("unit", "check")
+        self.assertEqual(0, clean.exit_code, clean.output)
+        os.chmod(self.folder / "run.sh", 0o775)
+        code, payload = self.json("unit", "check", "x")
+        self.assertEqual(1, code)
+        self.assertEqual(1, payload["summary"]["errors"])
+        [report] = payload["units"]
+        self.assertEqual(("x", "error"), (report["name"], report["worst"]))
+        self.assertEqual("unit-mode", report["findings"][0]["rule"])
+        os.chmod(self.folder / "run.sh", 0o755)
+        self.fake.props["x.service"]["UnitFileState"] = "disabled"
+        code, payload = self.json("unit", "check", "x")
+        self.assertEqual(0, code)
+        self.assertEqual(1, payload["summary"]["warnings"])
+
+    def test_unit_check_json_never_leaks_env(self) -> None:
+        self.fake.props["x.service"]["Environment"] = "API_TOKEN=s3cr3t"
+        result = self.clixz("unit", "check", "--json")
+        payload = json.loads(result.stdout)
+        rules = [f["rule"] for r in payload["units"] for f in r["findings"]]
+        self.assertIn("unit-secret", rules)
+        self.assertNotIn("s3cr3t", result.output)
+        self.assertNotIn("s3cr3t", self.clixz("unit", "check", "-v").output)
+
+    def test_unit_check_rich_output_escapes_markup(self) -> None:
+        (self.units / "[red]oops").mkdir()
+        result = self.clixz("unit", "check")
+        self.assertIn("[red]oops", result.output)
+
+    def test_unit_check_shows_cannot_audit_findings(self) -> None:
+        from functools import partial
+        from unittest import mock
+
+        from clixz import unitaudit
+        from clixz.unitsys import DpkgUnavailable
+
+        def down(paths):
+            raise DpkgUnavailable("dpkg unavailable (TimeoutExpired)")
+
+        (self.etc / "home.service").write_text("[Unit]\n")
+        st = os.stat(self.folder)
+        audit = partial(unitaudit.audit_units, etc_dir=self.etc, root_ids=(st.st_uid, st.st_gid),
+                        dpkg=down, local_dirs=())
+        with mock.patch("clixz.cli.audit_units", audit):
+            _, payload = self.json("unit", "check")
+            rich = self.clixz("unit", "check").output
+        host = next(r for r in payload["units"] if r["name"] is None)
+        self.assertTrue(any(f["cannot_audit"] for f in host["findings"]))
+        self.assertIn("not audited", rich)
+
+    def test_unit_fix_plan_writes_nothing(self) -> None:
+        os.chmod(self.folder / "run.sh", 0o775)
+        code, payload = self.json("unit", "fix", "x", "--plan")
+        self.assertEqual(0, code)
+        self.assertEqual("unit-fix", payload["action"])
+        self.assertEqual([["chmod", "0755", str(self.folder / "run.sh")]], payload["commands"])
+        self.assertEqual(0o775, os.stat(self.folder / "run.sh").st_mode & 0o777)
+
+    @unittest.skipIf(os.geteuid() == 0, "root needs no elevation")
+    def test_unit_fix_needs_root(self) -> None:
+        os.chmod(self.folder / "run.sh", 0o775)
+        result = self.clixz("unit", "fix", "x", "--yes")
+        self.assertEqual(2, result.exit_code)
+        self.assertIn("needs root", result.output)
+        self.assertEqual(0o775, os.stat(self.folder / "run.sh").st_mode & 0o777)
+
+    def test_unit_fix_applies_through_the_closed_list(self) -> None:
+        from unittest import mock
+
+        os.chmod(self.folder / "run.sh", 0o775)
+        with mock.patch("clixz.cli.ensure_root"):
+            code, payload = self.json("unit", "fix", "x", "--yes")
+        self.assertEqual(0, code, payload)
+        self.assertEqual([["chmod", "0755", str(self.folder / "run.sh")]], payload["executed"])
+        self.assertEqual(0o755, os.stat(self.folder / "run.sh").st_mode & 0o777)
+
+    def test_unit_fix_declined_applies_nothing(self) -> None:
+        from unittest import mock
+
+        os.chmod(self.folder / "run.sh", 0o775)
+        with mock.patch("clixz.cli.ensure_root"), mock.patch("clixz.cli.apply_unit_fixes") as apply:
+            result = self.runner.invoke(app, ["-c", str(self.config), "unit", "fix", "x"], input="n\n",
+                                        env={"NO_COLOR": "1", "COLUMNS": "200"})
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertIn("chmod 0755", result.output)   # the plan was shown before the question
+        apply.assert_not_called()
+        self.assertEqual(0o775, os.stat(self.folder / "run.sh").st_mode & 0o777)
+
+    @unittest.skipIf(os.geteuid() == 0, "root needs no elevation")
+    def test_unit_logs_needs_root(self) -> None:
+        from unittest import mock
+
+        with mock.patch("clixz.cli.unit_logs") as logs:
+            result = self.clixz("unit", "logs", "x")
+        self.assertEqual(2, result.exit_code)
+        self.assertIn("needs root", result.output)
+        logs.assert_not_called()
+
+    def test_unit_logs_converts_minutes_and_reports_a_refusal(self) -> None:
+        from unittest import mock
+
+        from clixz.unitlogs import LogsRefused
+
+        view = {"ok": True, "name": "x", "units": ["x.service"], "tail": 5, "since": 600,
+                "lines": ["2026-12-02 \x1b[31mhello[/red]"], "count": 1, "truncated": False}
+        with mock.patch("clixz.cli.ensure_root"), \
+                mock.patch("clixz.cli.unit_logs", return_value=view) as logs:
+            result = self.clixz("unit", "logs", "x", "--tail", "5", "--since", "10")
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertEqual({"tail": 5, "since": 600}, logs.call_args.kwargs)
+        self.assertIn("hello[/red]", result.output)
+        self.assertNotIn("\x1b", result.output)
+        with mock.patch("clixz.cli.ensure_root"), \
+                mock.patch("clixz.cli.unit_logs", side_effect=LogsRefused("logs not allowed for x")):
+            result = self.clixz("unit", "logs", "x")
+        self.assertEqual(1, result.exit_code)
+        self.assertIn("logs not allowed for x", result.output)
+
+    def test_unit_logs_since_refusal_speaks_in_minutes(self) -> None:
+        from unittest import mock
+
+        for since in ("0", "-5", "10081"):
+            with self.subTest(since=since), mock.patch("clixz.cli.ensure_root"), \
+                    mock.patch("clixz.cli.unit_logs") as logs:
+                result = self.clixz("unit", "logs", "x", "--since", since)
+            self.assertEqual(1, result.exit_code, result.output)
+            self.assertIn("--since must be a whole number of minutes from 1 to 10080", result.output)
+            self.assertNotIn("604800", result.output)
+            logs.assert_not_called()
+
+    def test_check_includes_units(self) -> None:
+        code, payload = self.json("check")
+        self.assertEqual(0, code, payload)
+        self.assertEqual(["x", None], [r["name"] for r in payload["units"]["units"]])
+        self.assertEqual(0, payload["units"]["summary"]["errors"])
+        self.assertTrue(self.audit.call_args.kwargs.get("include_stray", True))
+        os.chmod(self.folder / "run.sh", 0o775)
+        code, payload = self.json("check")
+        self.assertEqual(1, code)
+        self.assertEqual(1, payload["units"]["summary"]["errors"])
+        result = self.clixz("check")
+        self.assertEqual(1, result.exit_code)
+        self.assertIn("Units", result.output)
+        self.assertIn("unit-mode", result.output)
+
+    def test_check_service_argument_skips_units(self) -> None:
+        demo = self.base / "tree" / "apps" / "demo"
+        (demo / "config").mkdir(parents=True)
+        (demo / "data").mkdir()
+        (demo / "compose.yaml").write_text(_GOOD)
+        os.chmod(self.folder / "run.sh", 0o775)
+        for args in (("apps/demo",), ("--category", "apps")):
+            code, payload = self.json("check", *args)
+            self.assertNotIn("units", payload, args)
+        self.audit.assert_not_called()
+
+    def test_check_without_units_dir_still_looks_for_stray_units(self) -> None:
+        # Before the migration (#62), the home-made units are all outside /opt/units: the
+        # host-wide stray search matters most exactly when the units dir is missing.
+        from functools import partial
+        from unittest import mock
+
+        from clixz import unitaudit
+
+        text = self.config.read_text().replace(str(self.units), str(self.base / "nowhere"))
+        self.config.write_text(text)
+        (self.etc / "home-made.service").write_text("[Unit]\n")
+        audit = partial(unitaudit.audit_units, etc_dir=self.etc, dpkg=lambda paths: set(), local_dirs=())
+        with mock.patch("clixz.cli.audit_units", audit):
+            code, payload = self.json("check")
+            _, checked = self.json("unit", "check")
+        self.assertEqual(0, code, payload)   # unit-stray is info
+        for units in (payload["units"], checked):
+            self.assertIn("does not exist", units["note"])
+            [host] = units["units"]
+            self.assertIsNone(host["name"])
+            self.assertEqual([("unit-stray", str(self.etc / "home-made.service"))],
+                             [(f["rule"], f["path"]) for f in host["findings"]])
+
 
 if __name__ == "__main__":
     unittest.main()

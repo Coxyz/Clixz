@@ -44,6 +44,27 @@ rules:
   compose-empty: warn
   compose-invalid: error
 
+  # Host units (`clixz unit check`). Unlike compose findings, an error here
+  # changes the exit code of `clixz check`. `off` neither checks nor fixes.
+  unit-no-descriptor: warn     # a unit directory without unit.yaml
+  unit-descriptor: warn        # unit.yaml is invalid
+  unit-owner: error            # not owned by units.owner (fixed by `unit fix`)
+  unit-mode: error             # more permissive than the rule (fixed by `unit fix`)
+  unit-exec-bit: info          # executable file no Exec line targets
+  unit-acl: error              # extended POSIX ACL (fixed by `unit fix`)
+  unit-symlink: error          # a symbolic link in the unit directory
+  unit-exec-outside: error     # an Exec line targets code outside the unit directory
+  unit-exec-writable: error    # an Exec target or its parents is writable by a non-root account
+  unit-not-linked: error       # /etc/systemd/system/<unit> is not a link to the unit directory
+  unit-not-enabled: warn
+  unit-not-loaded: error
+  unit-orphan: error           # still running, but its file or link is gone (systemctl disable of a link)
+  unit-dropin: warn            # a drop-in overrides the unit
+  unit-secret: warn            # a variable or file name that suggests a secret
+  unit-failed: error
+  unit-timer-late: warn        # an active timer that has not fired for 3 periods, or has no next run
+  unit-stray: info             # a home-made unit outside /opt/units
+
 # Setting a list here REPLACES the built-in one, it does not add to it.
 mounts:
   # Handing one of these over is handing over the host, read-only or not.

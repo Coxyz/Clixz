@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import grp
 import json
 import os
@@ -11,8 +12,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _tempunits import allow_temp_units_dir
 from clixz.applyd import MAX_REQUEST, handle
-from clixz.config import parse_config
+from clixz.config import UnitsConfig, parse_config
 
 COMPOSE = "services:\n  demo:\n    image: nginx:1.27\n"
 
@@ -121,6 +123,57 @@ class ApplydTests(unittest.TestCase):
             answer = _send(self.config, {"cmd": "exposed"})
         self.assertFalse(answer["ok"])
         self.assertIn("boom", answer["error"])
+
+    def _unit_folder(self) -> None:
+        allow_temp_units_dir(self)
+        units = Path(self._tmp.name) / "units"
+        folder = units / "x"
+        folder.mkdir(parents=True)
+        (folder / "x.service").write_text("[Unit]\n")
+        (folder / "unit.yaml").write_text("name: x\nkind: daemon\nunits:\n  - x.service\n")
+        for path in (folder / "x.service", folder / "unit.yaml"):
+            os.chmod(path, 0o644)
+        os.chmod(units, 0o755)
+        os.chmod(folder, 0o775)   # the drift: group write on the unit folder
+        st = os.stat(folder)
+        owner = f"{pwd.getpwuid(st.st_uid).pw_name}:{grp.getgrgid(st.st_gid).gr_name}"
+        self.config = dataclasses.replace(self.config, units=UnitsConfig(dir=units, owner=owner))
+        self.folder = folder
+        for target in ("clixz.units.has_extended_acl", "clixz.unitaudit.has_extended_acl"):
+            patcher = mock.patch(target, return_value=False)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        fake = mock.Mock()
+        fake.show.return_value = {"Id": "x.service", "LoadState": "loaded", "UnitFileState": "enabled"}
+        patcher = mock.patch("clixz.plans.Systemctl", return_value=fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unit_fix_relayed_plan(self) -> None:
+        self._unit_folder()
+        planned = _send(self.config, {"cmd": "plan", "action": "unit-fix", "unit": "x"})
+        self.assertTrue(planned["ok"], planned)
+        plan = planned["plan"]
+        self.assertRegex(plan["id"], r"^[0-9a-f]{8}$")
+        self.assertEqual(("unit-fix", "unit x"), (plan["action"], plan["target"]))
+        self.assertEqual([["chmod", "0755", str(self.folder)]], plan["commands"])
+        self.assertEqual("x", plan["request"]["unit"])
+        applied = _send(self.config, {"cmd": "apply", "plan_id": plan["id"]})
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(0o755, self.folder.stat().st_mode & 0o777)
+
+    def test_unit_fix_refusals_are_answers(self) -> None:
+        self._unit_folder()
+        unknown = _send(self.config, {"cmd": "plan", "action": "unit-fix", "unit": "nope"})
+        self.assertTrue(unknown["ok"], unknown)
+        self.assertIsNone(unknown["plan"]["id"])
+        self.assertTrue(unknown["plan"]["blocked"])
+        for payload in ({"cmd": "plan", "action": "unit-fix", "unit": "../etc"},
+                        {"cmd": "plan", "action": "unit-fix", "unit": True},
+                        {"cmd": "plan", "action": "unit-fix", "unit": "x", "service": "apps/demo"}):
+            answer = _send(self.config, payload)
+            self.assertFalse(answer["ok"], payload)
+        self.assertEqual([], _send(self.config, {"cmd": "plans"})["plans"])
 
     def test_exposed_answers_even_without_a_database(self) -> None:
         answer = _send(self.config, {"cmd": "exposed"})

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from clixz.config import DEFAULT_RULES, migrate_raw, parse_config, validate_config
+from clixz.config import DEFAULT_RULES, UnitsConfig, migrate_raw, parse_config, validate_config
 
 
 def _v2() -> dict:
@@ -189,6 +189,115 @@ class SnapshotRetiredTests(unittest.TestCase):
     def test_npm_snapshot_is_reported_as_retired(self) -> None:
         issues = validate_config(_v2() | {"npm": {"database": "/x.sqlite", "snapshot": "/y.json"}})
         self.assertTrue(any("npm.snapshot" in i and "2.3" in i for i in issues), issues)
+
+
+class UnitsConfigTests(unittest.TestCase):
+    def test_default(self) -> None:
+        units = parse_config(_v2()).units
+        self.assertEqual(UnitsConfig(), units)
+        self.assertEqual(Path("/opt/units"), units.dir)
+        self.assertEqual("root:root", units.owner)
+        self.assertEqual(0o755, units.mode("script"))
+        self.assertEqual(0o755, units.mode("dir"))
+        self.assertEqual(0o644, units.mode("file"))
+        self.assertEqual(("clixz-*",), units.stray_ignore)
+
+    def test_a_section_overrides_the_defaults(self) -> None:
+        units = parse_config(_v2() | {"units": {
+            "dir": "/srv/units", "owner": "root:ops", "rules": {"file": "640"},
+            "stray_ignore": ["clixz-*", "backup-*"]}}).units
+        self.assertEqual(Path("/srv/units"), units.dir)
+        self.assertEqual("root:ops", units.owner)
+        self.assertEqual(0o640, units.mode("file"))
+        self.assertEqual(0o755, units.mode("script"))  # omitted rule keeps its default
+        self.assertEqual(("clixz-*", "backup-*"), units.stray_ignore)
+
+    def test_group_or_other_write_is_refused(self) -> None:
+        for rules, name in (({"file": "664"}, "file"), ({"dir": "757"}, "dir")):
+            with self.assertRaises(ValueError) as ctx:
+                parse_config(_v2() | {"units": {"rules": rules}})
+            self.assertIn(name, str(ctx.exception))
+
+    def test_setuid_is_refused(self) -> None:
+        for mode in ("4755", "2755", "1755"):
+            with self.assertRaises(ValueError, msg=mode):
+                parse_config(_v2() | {"units": {"rules": {"script": mode}}})
+
+    def test_relative_dir_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_config(_v2() | {"units": {"dir": "opt/units"}})
+
+    def test_unknown_rule_key_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_config(_v2() | {"units": {"rules": {"exe": "755"}}})
+
+    def test_a_bad_owner_or_mode_type_is_refused(self) -> None:
+        for section in ({"owner": "root"}, {"rules": {"file": 644}}, {"rules": {"file": "6x4"}},
+                        {"stray_ignore": "clixz-*"}, {"stray_ignore": [1]}):
+            with self.assertRaises(ValueError, msg=str(section)):
+                parse_config(_v2() | {"units": section})
+
+    def test_mode_of_an_unknown_role_raises(self) -> None:
+        with self.assertRaises(KeyError):
+            UnitsConfig().mode("exe")
+
+    def test_rules_are_not_shared_between_instances(self) -> None:
+        a, b = UnitsConfig(), UnitsConfig()
+        self.assertIsNot(a.rules, b.rules)
+
+    def test_validate_config_accepts_the_section(self) -> None:
+        self.assertEqual([], validate_config(_v2() | {"units": {"dir": "/opt/units"}}))
+
+    def test_a_system_or_ambiguous_dir_is_refused(self) -> None:
+        # Root acts on units.dir (clixz-apply): a system tree there would hand it to a plan.
+        for directory in ("/", "/etc", "/usr/local/x", "/var/lib/x", "/opt/my units", "/opt/../etc",
+                          "/opt/units/", "/opt//units", "/opt/un\tits", "/opt/un\x7fits", "/tmp/units",
+                          "/home/opxyz/units", "/srv/docker", "/srv/docker/units", "/srv",
+                          "/var/lib/clixz/units", "//etc", "//var/lib/x", "//", "///etc"):
+            with self.subTest(directory=directory):
+                with self.assertRaises(ValueError):
+                    parse_config(_v2() | {"units": {"dir": directory}})
+                issues = validate_config(_v2() | {"units": {"dir": directory}})
+                self.assertTrue(any("units.dir" in i for i in issues), issues)
+
+    def test_root_or_state_dir_under_units_dir_is_refused(self) -> None:
+        raw = _v2() | {"root_dir": "/opt/units/docker", "units": {"dir": "/opt/units"}}
+        with self.assertRaises(ValueError):
+            parse_config(raw)
+        self.assertTrue(any("units.dir" in i for i in validate_config(raw)))
+        raw = _v2() | {"state": {"dir": "/opt/units/state"}, "units": {"dir": "/opt/units"}}
+        with mock.patch.dict(os.environ, {"CLIXZ_STATE_DIR": ""}):
+            with self.assertRaises(ValueError):
+                parse_config(raw)
+        self.assertTrue(any("units.dir" in i for i in validate_config(raw)))
+
+    def test_overlap_check_reads_root_dir_with_a_double_slash(self) -> None:
+        # normpath keeps two leading slashes: //srv/docker is /srv/docker on Linux.
+        raw = _v2() | {"root_dir": "//opt/units/docker", "units": {"dir": "/opt/units"}}
+        with self.assertRaises(ValueError):
+            parse_config(raw)
+        self.assertTrue(any("units.dir" in i for i in validate_config(raw)))
+
+    def test_opt_units_and_neighbours_are_accepted(self) -> None:
+        for directory in ("/opt/units", "/opt/unitsx", "/srv/units", "/etcetera/units"):
+            with self.subTest(directory=directory):
+                units = parse_config(_v2() | {"units": {"dir": directory}}).units
+                self.assertEqual(Path(directory), units.dir)
+                self.assertEqual([], validate_config(_v2() | {"units": {"dir": directory}}))
+
+    def test_owner_and_mode_must_match_whole(self) -> None:
+        for section in ({"owner": "root:root\n"}, {"rules": {"file": "644\n"}}):
+            with self.subTest(section=section):
+                with self.assertRaises(ValueError):
+                    parse_config(_v2() | {"units": section})
+
+    def test_validate_config_reports_units_issue(self) -> None:
+        issues = validate_config(_v2() | {"units": {"dir": "opt/units", "rules": {"file": "666"},
+                                                    "colour": 1}})
+        self.assertTrue(any("units.dir" in i for i in issues), issues)
+        self.assertTrue(any("units.rules.file" in i for i in issues), issues)
+        self.assertTrue(any("units.colour" in i for i in issues), issues)
+        self.assertTrue(validate_config(_v2() | {"units": "yes"}))
 
 
 class MigrateTests(unittest.TestCase):

@@ -91,11 +91,14 @@ clixz show apps/atuin           # permissions, compose lint, paths, one screen
 clixz check [service]           # audit + lint. exit 1 on a permission error
 clixz exposed                   # what NPM publishes vs what service.yaml declares (sudo)
 clixz rules                     # the compose rules in effect, and what is ignored
+clixz unit ls|show|status|check [name]   # host units under /opt/units (2.7)
+clixz unit logs <name> [--tail N] [--since M]   # only if unit.yaml says logs: true (sudo)
 
 # write  (each accepts --plan: prints what it would do, writes nothing)
 clixz new apps/myapp [--compose F] [--service-file F]   # tree + compose + .env + service.yaml
 clixz edit apps/myapp --compose F                       # the old file goes to .archive/
 clixz fix [service]             # repair ownership and modes
+clixz unit fix [name]           # same for host units: owner, mode, ACL only
 clixz rm apps/myapp             # archive under .archive/  (--force deletes, TTY only)
 clixz category add media        # system account + directory + config entry
 clixz plan ls|show|apply|drop   # plans prepared through the MCP server
@@ -259,6 +262,80 @@ up later and looks unrelated.
 
 `clixz check` still *detects* leftover ACL entries from v1 and `clixz fix`
 clears them with `setfacl -b`.
+
+## Host units
+
+Home-grown host jobs (outside Docker) live in `/opt/units`, one folder per unit
+with a `unit.yaml` descriptor (name, kind `timer|daemon|oneshot`, `units:` — the
+systemd files it ships — and optional `logs`). The unit files are symlinked from
+`/etc/systemd/system`. That code runs as root, so a script another account can
+modify is root for that account: clixz audits it.
+
+```yaml
+# /etc/clixz/config.yaml
+units:
+  dir: /opt/units
+  owner: "root:root"                                 # must resolve on the host
+  rules: {dir: "755", script: "755", file: "644"}    # script = target of an Exec* line
+  stray_ignore: [clixz-*]                            # globs, never reported as stray
+```
+
+- **Read** (`ls`, `show`, `status`, `check`, `logs`). Unprivileged, through
+  `systemctl show` (closed list of properties, never `Environment`), `dpkg -S`
+  and `lstat` — except `logs`, which needs `sudo` from the CLI (`clixz unit
+  logs` reads the host journal as root). `show` includes
+  `README.md` (64 KiB, control characters removed). `logs` reads the journal of
+  the units the descriptor lists, and only if `unit.yaml` says `logs: true` — a
+  root-owned file no plan can write, unlike `docker.logs` in `config.yaml`.
+  Over MCP the journal goes through `clixz-inspect`.
+- **Fixed** (`sudo clixz unit fix [--plan]`, or the `unit-fix` plan): owner, mode
+  and POSIX ACL, nothing else. A fix only **removes** bits
+  (`new = current & (rule | 0o111)`): it never adds one, never touches `x`, and
+  never writes, creates, moves or deletes a file. The executor opens each path
+  without following links (`O_NOFOLLOW`, `O_PATH` + `/proc/self/fd` on Linux),
+  refuses hard-linked files, and accepts only `chown <units.owner>`, a
+  bit-removing `chmod` (the `x` bits are re-read at the gesture and kept), and
+  `setfacl -b` under `units.dir`, run in that order: chown, setfacl, chmod.
+  `units.dir` must be a normalised absolute path outside the system trees
+  (`/etc`, `/usr`, `/var`, `/tmp`, `/home`…) and must not overlap `root_dir` or
+  `state.dir`: the config is refused otherwise, and the executor checks again.
+- **Never**: start, stop, restart or enable a unit; edit a script, unit file,
+  `unit.yaml` or README; fix `unit-exec-*`, `unit-not-linked` or drop-ins; accept
+  an `error` rule, edit `lint.yaml` or `config.yaml` from the MCP.
+
+| Rule | Level | Flags |
+|---|---|---|
+| `unit-no-descriptor`, `unit-descriptor` | warn | folder without a valid `unit.yaml` |
+| `unit-owner`, `unit-mode`, `unit-acl` | error | wrong owner, mode more permissive than the rule, extended ACL (fixable) |
+| `unit-symlink` | error | a link inside the folder (never followed) |
+| `unit-exec-outside` | error | an Exec* line (or an interpreter's script) outside the folder and the system bin dirs; inline code (`-c`, `-s`); a launcher such as `sudo`, `nsenter`, `xargs` |
+| `unit-exec-writable` | error | an Exec* target or one of its parents is modifiable by a non-root account |
+| `unit-not-linked`, `unit-not-loaded` | error | not a link to the folder, not loaded |
+| `unit-orphan` | error | still running but `LoadState=not-found`: its file or link is gone (usually `systemctl disable` of a linked unit); relink with `systemctl link` |
+| `unit-failed` | error | `failed` or `Result` other than `success` |
+| `unit-not-enabled`, `unit-dropin`, `unit-secret` | warn | see `clixz unit check` |
+| `unit-timer-late` | warn | an active timer that has not fired for 3 periods, or has no next run at all |
+| `unit-exec-bit` | info | executable that no Exec* line targets |
+| `unit-stray` | info | a `/etc/systemd/system` unit or `/usr/local` file that no package owns and that is outside `/opt/units` |
+
+Levels are set in `lint.yaml` like the compose rules. Accepting a finding uses
+`unit:` instead of `service:`, and `rules` and `reason` are required:
+
+```yaml
+ignore:
+  - unit: textfile-collector            # a glob works
+    rules: [unit-exec-outside]
+    reason: "wraps the collector with nice on purpose"
+```
+
+A "could not audit" finding (unreadable folder, `dpkg` missing) is never
+silenced by `ignore.yaml` or `off`.
+
+systemd changes (`sudo clixz daemon install` renders them): `clixz-apply` gets
+`ReadWritePaths=-<units.dir>`, since `chmod` cannot be allowed without write
+access — the "content is read-only" guarantee is carried by the executor, not by
+systemd; `clixz-inspect` gains the `systemd-journal` group; `clixz-mcpd` is
+unchanged. Design and security notes: `docs/specs/2026-12-02-clixz-2.7.md`.
 
 ## The MCP gateway
 

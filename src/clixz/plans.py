@@ -52,14 +52,18 @@ from .policy import (
     order_fixes,
     resolve_service,
 )
-from .rules import IGNORE_FILE, Ignore, parse_ignores
+from .rules import AUDIT_RULES, IGNORE_FILE, Ignore, parse_ignores
 from .scaffold import CreateRequest, create_service, edit_service, plan_create, validate_service_name
 from .system import CommandExecutionError, CommandRunner
+from .unitaudit import audit_units
+from .unitfix import apply_unit_fixes, order_unit_fixes
+from .units import UNIT_NAME_RE
+from .unitsys import Systemctl, Systemd
 
-ACTIONS = ("new", "edit", "fix", "rm", "ignore")
-# Actions that act on no service: fix (all of them, when none is given) and
-# ignore (the host's ignore.yaml).
-_SERVICELESS = ("fix", "ignore")
+ACTIONS = ("new", "edit", "fix", "rm", "ignore", "unit-fix")
+# Actions that act on no service: fix (all of them, when none is given),
+# ignore (the host's ignore.yaml) and unit-fix (host units, never a service).
+_SERVICELESS = ("fix", "ignore", "unit-fix")
 PLAN_TTL = timedelta(hours=1)
 KEEP_EXPIRED = timedelta(hours=24)
 MAX_COMPOSE = 128 * 1024
@@ -108,6 +112,7 @@ class Request:
     service_yaml: str | None = None
     stack: str | None = None
     ignore: str | None = None   # the whole new ignore.yaml, for 'ignore'
+    unit: str | None = None     # a unit folder name, for 'unit-fix' (None: every unit)
 
     @classmethod
     def from_dict(cls, raw: object) -> "Request":
@@ -123,6 +128,15 @@ class Request:
             raise PlanError(f"'{action}' needs a service")
         if service is not None and action == "ignore":
             raise PlanError("'ignore' replaces the host's ignore.yaml: it takes no service")
+        if service is not None and action == "unit-fix":
+            raise PlanError("'unit-fix' acts on host units: it takes a 'unit', not a 'service'")
+        unit = raw.get("unit")
+        if unit is not None:
+            if action != "unit-fix":
+                raise PlanError("'unit' only goes with 'unit-fix'")
+            # str only: a bool or an int is not a name, whatever its str() looks like.
+            if not isinstance(unit, str) or not UNIT_NAME_RE.fullmatch(unit):
+                raise PlanError(f"invalid unit name: {str(unit)[:80]!r}")
         compose = _optional_text(raw, "compose", MAX_COMPOSE)
         service_yaml = _optional_text(raw, "service_yaml", MAX_SERVICE_YAML)
         if action not in ("new", "edit") and (compose is not None or service_yaml is not None):
@@ -139,15 +153,17 @@ class Request:
             if not isinstance(stack, str) or not STACK_RE.match(stack):
                 raise PlanError(f"invalid stack name: {stack!r}")
         return cls(action=str(action), service=service, compose=compose,
-                   service_yaml=service_yaml, stack=stack, ignore=ignore)
+                   service_yaml=service_yaml, stack=stack, ignore=ignore, unit=unit)
 
     def to_dict(self) -> dict:
         out = {"action": self.action, "service": self.service, "compose": self.compose,
                "service_yaml": self.service_yaml, "stack": self.stack}
         # Only when set: the other actions keep the request — and so the
-        # fingerprint — they had before 'ignore' existed.
+        # fingerprint — they had before 'ignore' and 'unit' existed.
         if self.ignore is not None:
             out["ignore"] = self.ignore
+        if self.unit is not None:
+            out["unit"] = self.unit
         return out
 
 
@@ -278,7 +294,8 @@ def _resolve(config: Config, service: str, blocked: list[str]) -> tuple[str, str
     try:
         return resolve_service(config, service)
     except KeyError as exc:
-        blocked.append(str(exc).strip("'\""))
+        # str() of a KeyError quotes its message; stripping quotes would also eat the message's own.
+        blocked.append(str(exc.args[0]) if exc.args else str(exc))
         return None
 
 
@@ -412,10 +429,16 @@ def _plan_rm(config: Config, request: Request) -> Plan:
 
 
 def _error_acceptances(config: Config, entries: tuple[Ignore, ...]) -> set[tuple[str, str]]:
-    """The (service pattern, rule) pairs that accept a rule ``lint.yaml`` makes an error."""
+    """The (pattern, rule) pairs that accept an error-level rule.
+
+    Error-level means ``lint.yaml`` (compose and unit rules) or the permission
+    audit, whose errors (owner, mode, symlink, missing-dir) are fixed. Unit
+    entries are keyed ``unit:<pattern>`` so they never collide with a service.
+    """
     levels = config.policy.lint.levels
-    return {(entry.service, rule) for entry in entries for rule in entry.rules
-            if levels.get(rule) == "error"}
+    audit_errors = {r.id for r in AUDIT_RULES if r.level == "error"}
+    return {(entry.service or f"unit:{entry.unit}", rule) for entry in entries
+            for rule in entry.rules if levels.get(rule) == "error" or rule in audit_errors}
 
 
 def _parse_ignore_text(text: str, issues: list[str]) -> tuple[Ignore, ...] | None:
@@ -461,9 +484,13 @@ def _plan_ignore(config: Config, request: Request) -> Plan:
     Accepting a ``warn`` or ``info`` finding changes what `clixz check` shows
     and nothing else: such findings never block a plan. Accepting an
     ``error`` one would unblock plans — a privileged compose, the Docker
-    socket — so the pairs (service, rule) at error level in ``lint.yaml`` must
-    all be in the current file already. The AI can keep them, reword their
-    reason or remove them; adding one stays the operator's decision, by hand.
+    socket — or hide a hole the audit reports, so the pairs (service or unit,
+    rule) at error level must all be in the current file already. Error level
+    means a rule set to ``error`` in ``lint.yaml`` (compose rules and unit rules
+    such as ``unit-exec-outside``), or an error of the permission audit
+    (``owner``, ``mode``, ``symlink``, ``missing-dir``): see ``_error_acceptances``.
+    The AI can keep them, reword their reason or remove them; adding one stays
+    the operator's decision, by hand.
     """
     assert request.ignore is not None
     blocked: list[str] = []
@@ -497,10 +524,13 @@ def _plan_ignore(config: Config, request: Request) -> Plan:
         added = _error_acceptances(config, entries) - _error_acceptances(config, current_entries)
         for service, rule in sorted(added):
             blocked.append(
-                f"{IGNORE_FILE}: accepting '{rule}' for {service} — an error in lint.yaml — "
+                f"{IGNORE_FILE}: accepting '{rule}' for {service} — an error-level rule "
+                "(lint.yaml or a permission/unit rule) — "
                 "is the operator's decision, not a plan's: `sudo clixz rules --edit-ignore`")
         known = [f"{c}/{s}" for c, s, _ in list_services(config)]
         for entry in entries:
+            if entry.service is None:   # a unit entry: no unit list to check against here
+                continue
             if not any(fnmatch.fnmatchcase(svc, entry.service) for svc in known):
                 warnings.append(f"{IGNORE_FILE}: '{entry.service}' matches no service "
                                 "(a typo, or a service since removed?)")
@@ -518,10 +548,39 @@ def _plan_ignore(config: Config, request: Request) -> Plan:
     return plan
 
 
+def _plan_unit_fix(config: Config, request: Request, systemd: Systemd | None = None) -> Plan:
+    """Owners, modes and ACLs of one unit folder, or of every one and of ``units.dir`` itself.
+
+    The commands are the audit's own fixes (``unit-owner``, ``unit-mode``,
+    ``unit-acl``, minus what ignore.yaml accepts), so a request can only name a
+    unit, never a path or a mode. At apply time they are computed again here
+    and run through ``apply_unit_fixes``, the closed-list executor.
+
+    The stray-unit search is left out: its findings carry no fix, and it would
+    run dpkg as root for nothing.
+    """
+    systemd = systemd if systemd is not None else Systemctl()
+    plan = Plan(action="unit-fix", target="all units", request=request)
+    if request.unit is not None:
+        plan.target = f"unit {request.unit}"
+    try:
+        reports = audit_units(config, systemd, request.unit, include_stray=False)
+    except (KeyError, ValueError) as exc:
+        # str() of a KeyError quotes its message; stripping quotes would also eat the message's own.
+        plan.blocked = [str(exc.args[0]) if exc.args else str(exc)]
+        return plan
+    plan.commands = order_unit_fixes([fix for r in reports for fix in r.fixes])
+    if not plan.commands:
+        plan.blocked = ["nothing to fix"]
+    plan.fingerprint = _digest(request.to_dict(), plan.commands)
+    return plan
+
+
 def compute(config: Config, request: Request) -> Plan:
     """The plan for ``request`` against the disk as it is. Writes nothing."""
     return {"new": _plan_new, "edit": _plan_edit, "fix": _plan_fix,
-            "rm": _plan_rm, "ignore": _plan_ignore}[request.action](config, request)
+            "rm": _plan_rm, "ignore": _plan_ignore,
+            "unit-fix": _plan_unit_fix}[request.action](config, request)
 
 
 # ─── store ───────────────────────────────────────────────────────────────────
@@ -663,6 +722,12 @@ def execute(config: Config, plan: Plan, *, komodo_client: object = None) -> Outc
         elif plan.action == "ignore":
             assert request.ignore is not None
             outcome.executed = write_ignore(config, request.ignore)
+        elif plan.action == "unit-fix":
+            # Never apply_fixes (the chown/chmod/setfacl binaries follow links):
+            # the closed list revalidates each command and acts on an O_NOFOLLOW descriptor.
+            result = apply_unit_fixes(config, plan.commands)
+            outcome.executed, outcome.failed = result.executed, result.failed
+            outcome.ok = not result.failed
     except (CommandExecutionError, RuntimeError, OSError, KeyError, ValueError) as exc:
         outcome.ok = False
         outcome.failed.append(([plan.action, plan.target], str(exc)))

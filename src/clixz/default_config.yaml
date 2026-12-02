@@ -92,5 +92,17 @@ npm:
 #     - apps/atuin
 #     - infra/komodo
 
+# Host systemd units kept in one directory (2.7): one sub-directory per unit,
+# with a unit.yaml. `clixz unit check` audits them; `unit fix` only removes
+# excess rights, never adds one. A mode giving write to the group or others, or
+# setuid/setgid, is refused as a config error.
+# units:
+#   dir: /opt/units
+#   owner: "root:root"
+#   rules: {dir: "755", script: "755", file: "644"}   # script = target of an Exec* line
+#   # Known units and files not to report as "outside /opt/units" (globs).
+#   stray_ignore:
+#     - clixz-*            # installed by `clixz daemon install`
+
 # The compose rules and the accepted exceptions are not in this file: see
 # lint.yaml and ignore.yaml next to it (`clixz rules`).

@@ -316,7 +316,21 @@ def clean(text: str) -> str:
 
 def logs_view(raw: bytes, *, tty: bool, redact: Redactor) -> dict:
     """Lines of a logs answer, cleaned, masked and bounded (the most recent kept)."""
-    text = "".join(f"{chunk}" for _, chunk in demux(raw, tty))
+    return bounded_lines("".join(f"{chunk}" for _, chunk in demux(raw, tty)), redact)
+
+
+def bounded_int(value: object, key: str, default: int | None, maximum: int) -> int | None:
+    """A whole number from 1 to ``maximum`` out of an untrusted value; ValueError otherwise."""
+    if value is None:
+        return default
+    # bool is an int in Python; `true` is not a number of lines.
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= maximum:
+        raise ValueError(f"'{key}' must be a whole number from 1 to {maximum}, got {value!r}")
+    return value
+
+
+def bounded_lines(text: str, redact: Redactor) -> dict:
+    """Text cleaned, masked, cut per line and bounded in size (the most recent lines kept)."""
     # Cleaned first: an escape between a key and its "=" would hide the pair
     # from the masking. Masked before splitting: a PEM block spans lines.
     lines = [line[:MAX_LINE] for line in redact(clean(text)).splitlines()]

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from pathlib import Path
@@ -145,6 +146,136 @@ class DockerConfig:
     logs: tuple[str, ...] = ()
 
 
+UNITS_RULE_NAMES = ("dir", "script", "file")
+UNITS_KEYS = ("dir", "owner", "rules", "stray_ignore")
+# Exactly three octal digits: a fourth would be setuid/setgid/sticky, which a
+# unit's files never need.
+_UNITS_MODE_RE = re.compile(r"^[0-7]{3}$")
+
+
+def _default_units_rules() -> dict[str, str]:
+    return {"dir": "755", "script": "755", "file": "644"}
+
+
+@dataclass(frozen=True)
+class UnitsConfig:
+    """Where the host's systemd units live, and the rights their files must have (2.7).
+
+    ``unit fix`` only ever removes bits (``current & (rule | 0o111)``), so a
+    rule that gave write to group or others would make clixz install the very
+    hole ``unit-exec-writable`` reports. Such a rule is a config error, and the
+    check lives in ``_units_issues`` so that loading and ``clixz check`` agree.
+    """
+
+    dir: Path = Path("/opt/units")
+    owner: str = "root:root"
+    rules: Mapping[str, str] = field(default_factory=_default_units_rules)
+    stray_ignore: tuple[str, ...] = ("clixz-*",)
+
+    def mode(self, role: str) -> int:
+        """The mode of ``role`` as an int; KeyError for a role that is not a rule."""
+        return int(self.rules[role], 8)
+
+
+# clixz-apply runs as root and chowns/chmods whatever lies under units.dir, on
+# a plan the MCP can ask for. A units.dir equal to or under one of these trees
+# would put system files within reach of that plan, so it is a config error.
+# "/" itself is refused separately: every path is "under" it.
+UNITS_DIR_FORBIDDEN: tuple[str, ...] = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/root",
+    "/var", "/proc", "/sys", "/dev", "/run", "/tmp", "/home",
+)
+_UNSAFE_CHAR_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def _within(path: str, top: str) -> bool:
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
+def units_dir_issue(directory: object, root_dir: object = None, state_dir: object = None) -> str | None:
+    """Why ``directory`` cannot be ``units.dir`` (None = acceptable).
+
+    One predicate for the config (loading and ``clixz check``) and for the
+    executor of unit fixes, which re-checks it before acting. ``root_dir`` and
+    ``state_dir`` must not overlap it either way: the plans and the service tree
+    are not unit files, and a unit fix must never reach them.
+    """
+    if not isinstance(directory, str) or not directory.startswith("/"):
+        return f"units.dir must be an absolute path, not {directory!r}"
+    # normpath keeps exactly two leading slashes (POSIX leaves "//" to the
+    # implementation), so "//etc" would pass the normpath test; Linux reads it as /etc.
+    if directory.startswith("//"):
+        return f"units.dir must start with a single /, not {directory!r}"
+    if os.path.normpath(directory) != directory or _UNSAFE_CHAR_RE.search(directory):
+        return f"units.dir must be a normalised path without spaces or control characters, not {directory!r}"
+    if directory == "/":
+        return "units.dir cannot be /"
+    for top in UNITS_DIR_FORBIDDEN:
+        if _within(directory, top):
+            return f"units.dir {directory} is a system directory or lies under {top}"
+    for name, other in (("root_dir", root_dir), ("state.dir", state_dir)):
+        if other is None:
+            continue
+        # The same reading as Linux: any run of leading slashes is one "/".
+        other = os.path.normpath("/" + str(other).lstrip("/")) if str(other).startswith("/") \
+            else os.path.normpath(str(other))
+        if _within(directory, other) or _within(other, directory):
+            return f"units.dir {directory} overlaps {name} {other}"
+    return None
+
+
+def _units_issues(raw: object, root_dir: object = None, state_dir: object = None) -> list[str]:
+    """Every problem of a ``units`` section (empty = OK). Shared by parsing and validation."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        return ["'units' must be a mapping"]
+    issues: list[str] = []
+    for key in raw:
+        if key not in UNITS_KEYS:
+            issues.append(f"unknown key units.{key} (known: {', '.join(UNITS_KEYS)})")
+    directory = raw.get("dir")
+    problem = units_dir_issue(str(UnitsConfig.dir) if directory is None else directory,
+                              root_dir, state_dir)
+    if problem:
+        issues.append(problem)
+    owner = raw.get("owner")
+    if owner is not None and (not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner)):
+        issues.append(f"units.owner must be 'user:group', not {owner!r}")
+    rules = raw.get("rules")
+    if rules is not None and not isinstance(rules, dict):
+        issues.append("units.rules must be a mapping")
+    elif isinstance(rules, dict):
+        for name, mode in rules.items():
+            if name not in UNITS_RULE_NAMES:
+                issues.append(f"unknown rule units.rules.{name} (known: {', '.join(UNITS_RULE_NAMES)})")
+            elif not isinstance(mode, str) or not _UNITS_MODE_RE.fullmatch(mode):
+                issues.append(f"units.rules.{name} must be three octal digits as a string "
+                              f"(setuid/setgid/sticky are refused), not {mode!r}")
+            elif int(mode, 8) & 0o022:
+                issues.append(f"units.rules.{name} = {mode} gives write to the group or others")
+    ignore = raw.get("stray_ignore")
+    if ignore is not None and (not isinstance(ignore, list) or not all(isinstance(p, str) for p in ignore)):
+        issues.append("units.stray_ignore must be a list of glob patterns")
+    return issues
+
+
+def _parse_units(raw: object, root_dir: object = None, state_dir: object = None) -> UnitsConfig:
+    issues = _units_issues(raw, root_dir, state_dir)
+    if issues:
+        raise ValueError(issues[0])
+    if not isinstance(raw, dict):
+        return UnitsConfig()
+    default = UnitsConfig()
+    return UnitsConfig(
+        dir=Path(raw["dir"]) if raw.get("dir") else default.dir,
+        owner=raw["owner"] if raw.get("owner") else default.owner,
+        rules=_default_units_rules() | (raw.get("rules") or {}),
+        stray_ignore=tuple(raw["stray_ignore"]) if raw.get("stray_ignore") is not None
+        else default.stray_ignore,
+    )
+
+
 # Every rule, with its built-in default. A config may override any of them; one
 # that omits a rule still works, which keeps `clixz check` usable on a host
 # whose /etc/clixz/config.yaml has not been updated yet.
@@ -178,6 +309,7 @@ class Config:
     state: StateConfig = field(default_factory=StateConfig)
     komodo: KomodoConfig = field(default_factory=KomodoConfig)
     docker: DockerConfig = field(default_factory=DockerConfig)
+    units: UnitsConfig = field(default_factory=UnitsConfig)
     # The directory config.yaml was read from; None for the bundled default.
     config_dir: Path | None = None
     # lint.yaml and ignore.yaml, read from config_dir.
@@ -285,6 +417,7 @@ def parse_config(raw: dict) -> Config:
             database=Path(str(npm_raw["database"])) if npm_raw.get("database") else None,
         )
 
+    state = _parse_state(raw.get("state"))
     return Config(
         root_dir=root_dir,
         categories=categories,
@@ -296,9 +429,10 @@ def parse_config(raw: dict) -> Config:
         repos_owner=repos_owner,
         repos_mode=repos_mode,
         npm=npm,
-        state=_parse_state(raw.get("state")),
+        state=state,
         komodo=_parse_komodo(raw.get("komodo")),
         docker=_parse_docker(raw.get("docker")),
+        units=_parse_units(raw.get("units"), root_dir, state.dir),
     )
 
 
@@ -368,7 +502,7 @@ def load_raw_config(source: Path | None) -> dict:
 # ─── structural validation (for `clixz check`) ───────────────────────────────
 
 KNOWN_TOP_LEVEL = {"root_dir", "categories", "rules", "exclude", "api", "images",
-                   "repos", "npm", "state", "komodo", "docker"}
+                   "repos", "npm", "state", "komodo", "docker", "units"}
 
 # Sections v1 understood and v2 does not. Naming them explicitly turns "unknown
 # key" — which reads like a typo — into an actionable migration message.
@@ -461,6 +595,11 @@ def validate_config(raw: dict) -> list[str]:
                     issues.append(f"docker.logs: {entry!r} is not category/service (ignored)")
                 elif entry.split("/", 1)[0] not in known:
                     issues.append(f"docker.logs: {entry!r} names an unknown category")
+
+    state = raw.get("state")
+    state_dir = state.get("dir") if isinstance(state, dict) and state.get("dir") else StateConfig.dir
+    root_dir = str(raw["root_dir"]) if str(raw.get("root_dir", "")).strip() else None
+    issues.extend(_units_issues(raw.get("units"), root_dir, state_dir))
 
     for section in ("state", "komodo"):
         if raw.get(section) is not None and not isinstance(raw[section], dict):

@@ -25,6 +25,9 @@ Protocol — one JSON object per connection, newline-terminated::
     {"cmd": "plan", "action": "category-add", "name": "media"} → CLI --plan, here
     {"cmd": "container-logs", "name": "atuin", "tail": 100}   → clixz-inspect
     {"cmd": "host"}                                           → computed here
+    {"cmd": "unit-show", "name": "backup"}                    → CLI, here
+    {"cmd": "plan", "action": "unit-fix", "unit": "backup"}   → clixz-apply
+    {"cmd": "unit-logs", "name": "backup", "tail": 100}       → clixz-inspect
 
 2.6 adds a third socket, ``clixz-inspect``: the running containers, read from
 dockerd in GET only by a process whose one privilege is the ``docker`` group.
@@ -54,6 +57,7 @@ from .hoststat import host_status
 from .plans import MAX_COMPOSE, MAX_IGNORE, MAX_SERVICE_YAML, PLAN_ID_RE, STACK_RE
 from .repo import REPO_NAME_RE, REPO_URL_RE
 from .todo import STATES
+from .units import UNIT_NAME_RE
 
 CLIXZ_BIN = env("BIN", "/usr/local/bin/clixz")
 SOCKET_PATH = env("MCPD_SOCKET", "/run/clixz-mcpd/clixz-mcpd.sock")
@@ -75,7 +79,10 @@ READ_COMMANDS = ("ls", "show", "check", "manifest", "config", "rules", "repos",
                  "categories", "todo", "todo-show")
 # Plans computed, stored and applied by clixz-apply: the four service actions,
 # and ignore (the host's ignore.yaml).
-APPLIED_ACTIONS = ("new", "edit", "fix", "rm", "ignore")
+APPLIED_ACTIONS = ("new", "edit", "fix", "rm", "ignore", "unit-fix")
+# Host units (/opt/units), read through the CLI: request -> `clixz unit <verb>`.
+_UNIT_READS = {"unit-ls": "ls", "unit-show": "show", "unit-status": "status", "unit-check": "check"}
+UNIT_READS = tuple(_UNIT_READS)
 # Mutations on something else than a service: planned by the CLI, never applied.
 NAMED_PLAN_ACTIONS = {
     "category-add": ["category", "add"],
@@ -86,7 +93,8 @@ NAMED_PLAN_ACTIONS = {
 RELAYED = ("plans", "plan-show", "plan-drop", "apply", "exposed",
            "todo-add", "todo-edit", "todo-rm")
 # Reads of the running containers, relayed to clixz-inspect.
-INSPECTED = ("containers", "container", "container-stats", "container-logs", "docker-info")
+INSPECTED = ("containers", "container", "container-stats", "container-logs", "docker-info",
+             "unit-logs")
 # Read verbs that are a subcommand of a group.
 _GROUP_READS = {"repos": ["repo", "ls"], "categories": ["category", "ls"]}
 
@@ -128,6 +136,19 @@ def _text(req: dict, key: str, limit: int, *, required: bool = False) -> str | N
         raise RequestError(f"'{key}' must be a string")
     if len(value.encode("utf-8")) > limit:
         raise RequestError(f"'{key}' is larger than {limit // 1024} KiB")
+    return value
+
+
+def _unit(value: object, *, required: bool) -> str | None:
+    if value is None:
+        if required:
+            raise RequestError("a unit 'name' is required")
+        return None
+    # fullmatch, not match: `$` would let a trailing newline through. A non-str is
+    # refused, never coerced.
+    if not isinstance(value, str) or not UNIT_NAME_RE.fullmatch(value):
+        # Bounded: the refusal goes back to the model, never the whole value.
+        raise RequestError(f"invalid unit name: {repr(value)[:64]}")
     return value
 
 
@@ -175,6 +196,16 @@ def build_argv(req: dict) -> list[str]:
     if cmd == "todo-show":
         return [CLIXZ_BIN, "todo", "show", str(_item_id(req)), "--json"]
 
+    if cmd in _UNIT_READS:
+        argv = [CLIXZ_BIN, "unit", _UNIT_READS[cmd], "--json"]
+        if cmd != "unit-ls":
+            name = _unit(req.get("name"), required=(cmd != "unit-check"))
+            if name:
+                argv.append(name)
+        if cmd == "unit-check" and req.get("verbose") is True:
+            argv.append("--verbose")
+        return argv
+
     if cmd in READ_COMMANDS:
         argv = [CLIXZ_BIN, str(cmd), "--json"]
         if cmd in ("check", "show"):
@@ -198,7 +229,7 @@ def build_argv(req: dict) -> list[str]:
         return _named_plan(str(req["action"]), req)
 
     raise RequestError(
-        f"command not allowed: {cmd!r} (read: {', '.join(READ_COMMANDS)}; "
+        f"command not allowed: {cmd!r} (read: {', '.join((*READ_COMMANDS, *UNIT_READS))}; "
         f"plan: {', '.join((*APPLIED_ACTIONS, *NAMED_PLAN_ACTIONS))}; "
         f"relayed: {', '.join(RELAYED)}; inspect: {', '.join(INSPECTED)}, host)"
     )
@@ -215,6 +246,15 @@ def _relay_payload(req: dict) -> dict:
             if req.get("service") is not None:
                 raise RequestError("'ignore' replaces the host's ignore.yaml: it takes no service")
             out["ignore"] = _text(req, "ignore", MAX_IGNORE, required=True)
+            return out
+        if action == "unit-fix":
+            # A unit is not a service: refusing the key, rather than ignoring it,
+            # tells the caller it asked for the wrong thing.
+            if "service" in req:
+                raise RequestError("'unit-fix' takes a 'unit', not a service")
+            unit = _unit(req.get("unit"), required=False)
+            if unit:
+                out["unit"] = unit
             return out
         service = _service(req.get("service"), required=(action != "fix"))
         if service:
@@ -251,7 +291,9 @@ def _inspect_payload(req: dict) -> dict:
         if not isinstance(name, str) or not _CONTAINER_RE.match(name):
             raise RequestError(f"invalid container name: {name!r}")
         out["name"] = name
-    if cmd == "container-logs":
+    if cmd == "unit-logs":
+        out["name"] = _unit(name, required=True)
+    if cmd in ("container-logs", "unit-logs"):
         for key in ("tail", "since"):
             value = req.get(key)
             if value is None:
@@ -311,6 +353,10 @@ def access() -> dict:
         plan.append({"request": action,
                      "runs": " ".join(["clixz", *argv, plan_options.get(action, "")]).strip()})
 
+    for cmd in UNIT_READS:
+        argv = build_argv({"cmd": cmd, "name": "unit"})[1:]
+        read.append({"request": cmd, "runs": " ".join(["clixz", *argv]).strip()})
+
     relay = [{"request": f"plan {action}",
               "does": "compute and store a plan (clixz-apply)"} for action in APPLIED_ACTIONS]
     does = {"plans": "list the stored plans", "plan-show": "one stored plan",
@@ -324,6 +370,7 @@ def access() -> dict:
         "container-stats": "CPU, memory, PIDs, I/O of one container or of every running one",
         "container-logs": "the last lines, masked — only for the services in docker.logs",
         "docker-info": "dockerd's version, counts, storage driver, swarm state",
+        "unit-logs": "the last journal lines of one host unit, masked",
     }
     inspect = [{"request": cmd, "does": inspect_does[cmd]} for cmd in INSPECTED]
     inspect.append({"request": "host", "does": "load, memory, pressure, disks, temperature (here)"})

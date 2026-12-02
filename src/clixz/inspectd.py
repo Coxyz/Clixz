@@ -17,6 +17,10 @@ set::
     container-logs   name [tail] [since]
                                     the last lines, masked; only for config.docker.logs
     docker-info                     dockerd's version, counts, storage, swarm state
+    unit-logs        name [tail] [since]
+                                    a host unit's journal, masked; only if its unit.yaml has
+                                    ``logs: true`` (no dockerd involved: journalctl, via the
+                                    systemd-journal group)
 
 Each request leaves one line in the unit's journal — the request, never what
 was read.
@@ -33,6 +37,7 @@ from typing import Any, Callable
 from . import runtime
 from .config import Config, load_config
 from .docker_api import DockerClient, DockerError, NotFound
+from .unitlogs import LogsRefused, unit_logs
 
 MAX_REQUEST = 4 * 1024
 STATS_WORKERS = 4
@@ -56,13 +61,10 @@ def _container(req: dict, *, required: bool = True) -> str | None:
 
 
 def _bounded(req: dict, key: str, default: int | None, maximum: int) -> int | None:
-    value = req.get(key)
-    if value is None:
-        return default
-    # bool is an int in Python; `true` is not a number of lines.
-    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= maximum:
-        raise RequestError(f"'{key}' must be a whole number from 1 to {maximum}, got {value!r}")
-    return value
+    try:
+        return runtime.bounded_int(req.get(key), key, default, maximum)
+    except ValueError as exc:
+        raise RequestError(str(exc)) from None
 
 
 def _containers(client: DockerClient, config: Config, req: dict) -> dict:
@@ -115,10 +117,17 @@ def _info(client: DockerClient, config: Config, req: dict) -> dict:
     return {"ok": True, "docker": runtime.info_view(client.info())}
 
 
-COMMANDS: dict[str, Callable[[DockerClient, Config, dict], dict]] = {
+def _unit_logs(client: DockerClient | None, config: Config, req: dict) -> dict:
+    # Every field is revalidated in unit_logs; nothing here picks a path or an option.
+    return unit_logs(config, req.get("name"), tail=req.get("tail"), since=req.get("since"))
+
+
+COMMANDS: dict[str, Callable[[Any, Config, dict], dict]] = {
     "containers": _containers, "container": _detail, "container-stats": _stats,
-    "container-logs": _logs, "docker-info": _info,
+    "container-logs": _logs, "docker-info": _info, "unit-logs": _unit_logs,
 }
+# Requests that never talk to dockerd: no client is built for them.
+NO_DOCKER = frozenset({"unit-logs"})
 
 
 def handle(raw: bytes, config: Config, client: DockerClient | None = None) -> dict[str, Any]:
@@ -134,10 +143,11 @@ def handle(raw: bytes, config: Config, client: DockerClient | None = None) -> di
     command = COMMANDS.get(cmd) if isinstance(cmd, str) else None
     if command is None:
         return {"ok": False, "error": f"command not allowed: {cmd!r} (known: {', '.join(COMMANDS)})"}
-    client = client or DockerClient(str(config.docker.socket))
+    if cmd not in NO_DOCKER:
+        client = client or DockerClient(str(config.docker.socket))
     try:
         answer = command(client, config, req)
-    except RequestError as exc:
+    except (RequestError, LogsRefused) as exc:
         _log(f"{cmd}: refused")
         return {"ok": False, "error": str(exc)}
     except NotFound:

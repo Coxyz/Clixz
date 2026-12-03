@@ -33,7 +33,7 @@ DEFAULT_BRANCH = "main"
 
 
 def validate_repo_name(name: str) -> None:
-    if not REPO_NAME_RE.match(name):
+    if not REPO_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid repo name '{name}' "
             "(alphanumeric, '.', '-', '_', no leading/trailing punctuation)"
@@ -41,7 +41,7 @@ def validate_repo_name(name: str) -> None:
 
 
 def validate_repo_url(url: str) -> None:
-    if not REPO_URL_RE.match(url):
+    if not REPO_URL_RE.fullmatch(url):
         raise ValueError(
             f"Invalid repo URL '{url}' (expected https://…, ssh://… or user@host:path)"
         )
@@ -139,7 +139,7 @@ MODE_RE = re.compile(r"^([0-7]{3,4}|[ugoa]*[-+=][rwxXst]*(,[ugoa]*[-+=][rwxXst]*
 
 
 def validate_mode(mode: str) -> None:
-    if not MODE_RE.match(mode):
+    if not MODE_RE.fullmatch(mode):
         raise ValueError(f"Invalid repos.mode '{mode}' (octal, or symbolic like u+rwX,g+rwX)")
 
 

@@ -8,11 +8,14 @@ strip them. It never writes one.
 
 from __future__ import annotations
 
+import errno
 import grp
+import os
 import pwd
 import shutil
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,6 +130,34 @@ def has_extended_acl(path: Path) -> bool:
         if tag in ("user", "group") and qualifier:
             return True
     return False
+
+
+# The kernel keeps these xattrs only for an ACL beyond the mode bits (an ACL equivalent to the mode
+# is stored as the mode alone), so their presence is exactly "an extended ACL".
+_ACL_XATTRS = ("system.posix_acl_access", "system.posix_acl_default")
+# No xattr support on this filesystem, or the path is gone since it was listed: no ACL to report.
+_NO_ACL_ERRNOS = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOENT)
+
+
+def acl_state(path: Path) -> bool | None:
+    """True if ``path`` carries an extended or default POSIX ACL, False if not, None if this host
+    cannot tell (the host-units audit, 2.7).
+
+    On Linux the ACL xattrs are listed directly — no process per file, and ``follow_symlinks=False``
+    so a link is never followed. Elsewhere (macOS, the dev machine) getfacl is asked, if it is
+    installed; without it the answer is None, not False: the audit then says once that ACLs went
+    unchecked rather than reporting every file as clean. The service audit keeps
+    ``has_extended_acl``.
+    """
+    if sys.platform == "linux" and hasattr(os, "listxattr"):
+        try:
+            names = os.listxattr(path, follow_symlinks=False)
+        except OSError as exc:
+            return False if exc.errno in _NO_ACL_ERRNOS else None
+        return any(name in _ACL_XATTRS for name in names)
+    if shutil.which("getfacl") is None:
+        return None
+    return has_extended_acl(path)
 
 
 # ─── execution ───────────────────────────────────────────────────────────────

@@ -14,6 +14,7 @@ from clixz.repo import (
     plan_add,
     plan_fix,
     public_url,
+    validate_repo_name,
     validate_repo_url,
 )
 
@@ -71,9 +72,14 @@ class UrlTests(unittest.TestCase):
 
     def test_a_url_cannot_be_an_option_or_a_local_path(self) -> None:
         for url in ("--upload-pack=touch /tmp/x", "-oProxyCommand=x", "/etc", "file:///etc",
-                    "https://h/p; rm -rf /"):
+                    "https://h/p; rm -rf /", "https://github.com/me/x.git\n"):
             with self.assertRaises(ValueError, msg=url):
                 validate_repo_url(url)
+
+    def test_a_name_with_a_trailing_newline_is_refused(self) -> None:
+        # `$` alone matches before a final "\n": the name would become a directory name.
+        with self.assertRaises(ValueError):
+            validate_repo_name("x\n")
 
 
 class PlanTests(unittest.TestCase):

@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from pathlib import Path
+from types import MappingProxyType
 
 import yaml
 
@@ -171,6 +172,11 @@ class UnitsConfig:
     owner: str = "root:root"
     rules: Mapping[str, str] = field(default_factory=_default_units_rules)
     stray_ignore: tuple[str, ...] = ("clixz-*",)
+
+    def __post_init__(self) -> None:
+        # Frozen all the way down: a read-only copy, so neither a caller nor the dict it came
+        # from can loosen a rule after validation. Equality still compares the contents.
+        object.__setattr__(self, "rules", MappingProxyType(dict(self.rules)))
 
     def mode(self, role: str) -> int:
         """The mode of ``role`` as an int; KeyError for a role that is not a rule."""
@@ -478,7 +484,7 @@ def _parse_docker(raw: object) -> DockerConfig:
     if not isinstance(logs, list):
         raise ValueError("docker.logs must be a list of category/service")
     # A malformed entry grants nothing: validate_config reports it.
-    entries = tuple(str(e) for e in logs if isinstance(e, str) and _LOGS_ENTRY_RE.match(e))
+    entries = tuple(str(e) for e in logs if isinstance(e, str) and _LOGS_ENTRY_RE.fullmatch(e))
     return DockerConfig(
         socket=Path(str(raw["socket"])) if raw.get("socket") else DockerConfig.socket,
         logs=entries,
@@ -591,7 +597,7 @@ def validate_config(raw: dict) -> list[str]:
         elif isinstance(logs, list):
             known = categories if isinstance(categories, dict) else {}
             for entry in logs:
-                if not isinstance(entry, str) or not _LOGS_ENTRY_RE.match(entry):
+                if not isinstance(entry, str) or not _LOGS_ENTRY_RE.fullmatch(entry):
                     issues.append(f"docker.logs: {entry!r} is not category/service (ignored)")
                 elif entry.split("/", 1)[0] not in known:
                     issues.append(f"docker.logs: {entry!r} names an unknown category")
@@ -623,9 +629,9 @@ def validate_config(raw: dict) -> list[str]:
             elif key not in REPOS_KEYS:
                 issues.append(f"unknown key repos.{key} (known: {', '.join(REPOS_KEYS)})")
         owner = repos.get("owner")
-        if owner is not None and not _OWNER_RE.match(str(owner)):
+        if owner is not None and not _OWNER_RE.fullmatch(str(owner)):
             issues.append(f"repos.owner must be 'user:group', not {owner!r}")
-        if repos.get("mode") is not None and not MODE_RE.match(str(repos["mode"])):
+        if repos.get("mode") is not None and not MODE_RE.fullmatch(str(repos["mode"])):
             issues.append(f"repos.mode must be octal or a chmod symbolic spec "
                           f"(u+rwX,g+rwX), not {repos['mode']!r}")
 

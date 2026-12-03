@@ -18,9 +18,10 @@ from pathlib import Path
 
 from .config import Config
 from .runtime import clean
-from .system import has_extended_acl
+from .system import acl_state
 from .units import (
     _DEFAULT_LEVELS,
+    ACL_UNCHECKED,
     DESCRIPTOR_FILE,
     UNIT_NAME_RE,
     UnitDir,
@@ -319,7 +320,7 @@ def _link_chain(path: Path) -> list[Path]:
 
 
 def writable_by_non_root(path: Path, *, inside: Path | None = None, root_uid: int = 0,
-                         root_gid: int = 0) -> str | None:
+                         root_gid: int = 0, on_acl_unknown=None) -> str | None:
     """The first path, from ``path`` up to "/", that an account other than root could modify, or None.
 
     Modifiable: owner uid not root, write for others, group write with a gid that is not root's,
@@ -368,7 +369,12 @@ def writable_by_non_root(path: Path, *, inside: Path | None = None, root_uid: in
                 return shown(p)
             if not stat.S_ISLNK(mode):
                 if p not in acl:
-                    acl[p] = has_extended_acl(p)
+                    state = acl_state(p)
+                    if state is None and on_acl_unknown is not None:
+                        # Unknown is not "no ACL": the caller says so, once per audit, as a
+                        # `unit-acl` that cannot be audited. The mode and owner are still judged.
+                        on_acl_unknown()
+                    acl[p] = bool(state)
                 writable = bool(mode & stat.S_IWOTH) or (bool(mode & stat.S_IWGRP)
                                                           and st.st_gid not in trusted_gids) or acl[p]
                 # POSIX sticky bit: in such a folder only an entry's owner (or root) may rename or
@@ -433,6 +439,10 @@ def _no_next_run(props: dict[str, str]) -> bool:
 def _timer_late(props: dict[str, str], now: float) -> str | None:
     """Why an active timer is late, or None. Anything unparseable gives None: no guessing."""
     if _no_next_run(props):
+        if props.get("SubState", "") == "elapsed":
+            # A one-shot timer (OnBootSec= or OnActiveSec= alone) stays active/elapsed once fired,
+            # with nothing scheduled, by design: that is not lateness.
+            return None
         # Seen on Boxyz: an active timer with nothing scheduled never fires again, whatever its period.
         return "active but has no next run (no next elapse, realtime or monotonic)"
     periodic = _PERIODIC_RE.findall(props.get("TimersMonotonic", ""))
@@ -514,16 +524,18 @@ def _check_running(auditor: _Auditor, unit: UnitDir, name: str, props: dict[str,
 def _apply_unit_ignores(config: Config, report: UnitReport) -> UnitReport:
     """Move what ignore.yaml accepts (`unit:` entries only) out of the findings, and so out of fixes.
 
-    A host-wide finding (no unit) is matched on the name of its path: a folder without
-    descriptor, a stray file.
+    A `unit:` entry names a unit folder, so it only ever matches a finding of that unit. A
+    host-wide finding (unit None: the units dir, a folder without descriptor, a stray file) is
+    never matched: `unit: backup` must not hide /usr/local/bin/backup. Strays are silenced by
+    ``units.stray_ignore`` (config.yaml) only.
     """
     kept = []
     for finding in report.findings:
-        if finding.cannot_audit:  # a gap in the audit is not a deviation one can accept
+        # A gap in the audit is not a deviation one can accept, nor is a host-wide finding.
+        if finding.cannot_audit or finding.unit is None:
             kept.append(finding)
             continue
-        key = finding.unit if finding.unit is not None else Path(finding.path).name
-        entry = next((e for e in config.policy.ignores if e.matches_unit(key, finding.rule)), None)
+        entry = next((e for e in config.policy.ignores if e.matches_unit(finding.unit, finding.rule)), None)
         if entry is None:
             kept.append(finding)
         else:
@@ -590,8 +602,12 @@ def audit_unit(config: Config, unit: UnitDir, systemd: Systemd, *, now: float | 
         scripts = found_scripts
 
     _check_writable(auditor, unit, binaries, found_scripts, root_ids)
+    auditor.acl_gap(unit.path)
     report = UnitReport(unit.name, unit.path, unit.descriptor, auditor.findings, [])
-    report.findings += audit_files(config, unit, scripts)
+    files = audit_files(config, unit, scripts)
+    if any(_acl_gap(f) for f in report.findings):
+        files = [f for f in files if not _acl_gap(f)]  # one ACL gap per audit, not one per walk
+    report.findings += files
     return _apply_unit_ignores(config, report)
 
 
@@ -605,10 +621,14 @@ def _check_writable(auditor: _Auditor, unit: UnitDir, binaries: list[str], scrip
     folder = os.path.normpath(str(unit.path))
     targets = dict.fromkeys([*binaries, *(str(s) for s in sorted(scripts))])
     reported: set[str] = set()
+
+    def acl_unknown() -> None:
+        auditor.acl_unchecked = True  # reported by the audit's single ACL gap (audit_unit)
+
     for target in targets:
         inside = Path(folder) if _under(target, folder) else None  # normalised, like target
         offending = writable_by_non_root(Path(target), inside=inside, root_uid=root_ids[0],
-                                         root_gid=root_ids[1])
+                                         root_gid=root_ids[1], on_acl_unknown=acl_unknown)
         if not os.path.lexists(target):
             if target in reported:
                 continue
@@ -695,6 +715,10 @@ def _is_regular(entry: os.DirEntry) -> bool:
         return False
 
 
+def _acl_gap(finding: UnitFinding) -> bool:
+    return finding.rule == "unit-acl" and finding.cannot_audit and finding.message == ACL_UNCHECKED
+
+
 def _bare_message(folder: Path) -> str:
     if os.path.islink(folder):
         return "is a symbolic link, not a unit folder (never followed)"
@@ -725,7 +749,16 @@ def audit_units(config: Config, systemd: Systemd, name: str | None = None, *, in
     host = _Auditor(config, None, set())
     for folder in bare:
         host.add("unit-no-descriptor", folder, _bare_message(folder))
-    findings = host.findings + audit_units_dir(config)
+    # ACLs that cannot be checked are a property of the host, not of a unit: said once, here.
+    for report in reports:
+        kept = [f for f in report.findings if not _acl_gap(f)]
+        host.acl_unchecked = host.acl_unchecked or len(kept) != len(report.findings)
+        report.findings = kept
+    findings = audit_units_dir(config)
+    if any(_acl_gap(f) for f in findings):
+        host.acl_unchecked = False
+    host.acl_gap(config.units.dir)
+    findings = host.findings + findings
     if include_stray:
         findings += stray(config, **{k: v for k, v in paths.items() if k in _STRAY_KW})
     reports.append(_apply_unit_ignores(config, UnitReport(None, config.units.dir, None, findings, [])))
@@ -769,8 +802,43 @@ def unit_status(unit: UnitDir, systemd: Systemd, *,
     return rows
 
 
-def unit_summary(report: UnitReport, status: list[dict]) -> dict:
-    """One `unit ls` row. The state is the main unit's: the .timer of a timer, else the .service."""
+def read_uptime(path: str = "/proc/uptime") -> float | None:
+    """Seconds since boot (the first field of /proc/uptime), or None where it cannot be read."""
+    try:
+        with open(path, encoding="ascii") as handle:
+            return float(handle.read(64).split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _next_trigger(row: dict, now: float | None, uptime) -> str:
+    """NextElapseUSecRealtime as is; else the monotonic next elapse turned into wall-clock time.
+
+    systemd leaves the realtime value empty for a timer of OnUnitActiveSec=/OnBootSec= alone and
+    gives the time since boot instead. Boot time is now - uptime; without an uptime the value stays
+    empty rather than guessed. Formatted like systemd's realtime (LC_ALL=C, local time).
+    """
+    realtime = row.get("NextElapseUSecRealtime") or ""
+    if realtime.strip():
+        return realtime
+    monotonic = parse_duration(row.get("NextElapseUSecMonotonic") or "")
+    if monotonic is None:
+        return realtime
+    since_boot = uptime()
+    if since_boot is None:
+        return realtime
+    now = time.time() if now is None else now
+    try:
+        return time.strftime("%a %Y-%m-%d %H:%M:%S %Z", time.localtime(now - since_boot + monotonic))
+    except (OverflowError, ValueError, OSError):
+        return ""  # out of the platform's time range: left empty rather than a crash of `unit ls`
+
+
+def unit_summary(report: UnitReport, status: list[dict], *, now: float | None = None,
+                 uptime=read_uptime) -> dict:
+    """One `unit ls` row. The state is the main unit's: the .timer of a timer, else the .service.
+
+    ``now`` and ``uptime`` (a callable giving seconds since boot, or None) are for tests."""
     descriptor = report.descriptor
     kind = descriptor.kind if descriptor else ""
     names = descriptor.units if descriptor else ()
@@ -791,7 +859,7 @@ def unit_summary(report: UnitReport, status: list[dict]) -> dict:
         "description": descriptor.description if descriptor else "",
         "state": state,
         "last_trigger": main_row.get("LastTriggerUSec") if kind == "timer" else None,
-        "next_trigger": main_row.get("NextElapseUSecRealtime") if kind == "timer" else None,
+        "next_trigger": _next_trigger(main_row, now, uptime) if kind == "timer" else None,
         "restarts": service_row.get("NRestarts"),
         "findings": counts,
         "worst": report.worst,

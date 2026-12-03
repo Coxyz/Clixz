@@ -139,7 +139,7 @@ class ApplydTests(unittest.TestCase):
         owner = f"{pwd.getpwuid(st.st_uid).pw_name}:{grp.getgrgid(st.st_gid).gr_name}"
         self.config = dataclasses.replace(self.config, units=UnitsConfig(dir=units, owner=owner))
         self.folder = folder
-        for target in ("clixz.units.has_extended_acl", "clixz.unitaudit.has_extended_acl"):
+        for target in ("clixz.units.acl_state", "clixz.unitaudit.acl_state"):
             patcher = mock.patch(target, return_value=False)
             patcher.start()
             self.addCleanup(patcher.stop)

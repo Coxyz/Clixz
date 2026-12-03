@@ -82,6 +82,15 @@ class RequestTests(unittest.TestCase):
             with self.assertRaises(PlanError, msg=repr(raw)):
                 Request.from_dict(raw)
 
+    def test_a_trailing_newline_is_refused(self) -> None:
+        # `^…$` with .match accepts "x\n": every name check is a fullmatch.
+        for raw in ({"action": "edit", "service": "apps/x\n"},
+                    {"action": "new", "service": "apps/x", "stack": "x\n"}):
+            with self.assertRaises(PlanError, msg=repr(raw)):
+                Request.from_dict(raw)
+        with self.assertRaises(PlanError):
+            plans._check_id("0123abcd\n")
+
     def test_contents_are_capped(self) -> None:
         with self.assertRaises(PlanError):
             Request.from_dict({"action": "new", "service": "apps/x",
@@ -423,7 +432,7 @@ class UnitFixPlanTests(PlanTestCase):
         super().setUp()
         allow_temp_units_dir(self)
         self.acl_paths: set[str] = set()
-        for target in ("clixz.units.has_extended_acl", "clixz.unitaudit.has_extended_acl"):
+        for target in ("clixz.units.acl_state", "clixz.unitaudit.acl_state"):
             patcher = mock.patch(target, side_effect=lambda p: str(p) in self.acl_paths)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -490,6 +499,25 @@ class UnitFixPlanTests(PlanTestCase):
         # The KeyError's own message, whole: no quote stripped off its end.
         self.assertEqual(["Unknown unit 'nope'"], plan.blocked)
         self.assertEqual([], plan.commands)
+
+    def test_too_many_fixes_are_blocked(self) -> None:
+        # A plan is read by the model: over 500 commands, the operator runs the fix on the host.
+        for i in range(plans.MAX_UNIT_FIXES):
+            path = self.folder / f"f{i}"
+            path.write_text("x")
+            os.chmod(path, 0o666)
+        plan = self.plan()
+        self.assertEqual(["too many fixes at once: run `sudo clixz unit fix` on the host"], plan.blocked)
+        self.assertEqual([], plan.commands)
+        os.chmod(self.script, 0o755)   # exactly the limit: allowed
+        self.assertEqual(plans.MAX_UNIT_FIXES, len(self.plan().commands))
+
+    def test_an_unexpected_audit_error_is_blocked_by_its_type_only(self) -> None:
+        with mock.patch("clixz.plans.audit_units", side_effect=RuntimeError("/etc/shadow: s3cr3t")):
+            plan = plans.compute(self.config, Request.from_dict({"action": "unit-fix", "unit": "x"}))
+        self.assertEqual(["the unit audit failed (RuntimeError)"], plan.blocked)
+        self.assertEqual([], plan.commands)
+        self.assertNotIn("s3cr3t", json.dumps(plan.blocked))
 
     def test_an_accepted_deviation_is_not_fixed(self) -> None:
         policy = Policy(lint=self.config.policy.lint,

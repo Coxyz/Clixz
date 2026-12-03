@@ -394,8 +394,8 @@ class UnitCliTests(unittest.TestCase):
             dpkg=lambda paths: set(paths), local_dirs=()))
         acl = mock.Mock(return_value=False)
         for target, value in (
-            ("clixz.units.has_extended_acl", acl),
-            ("clixz.unitaudit.has_extended_acl", acl),
+            ("clixz.units.acl_state", acl),
+            ("clixz.unitaudit.acl_state", acl),
             ("clixz.cli.Systemctl", lambda: self.fake),
             ("clixz.cli.audit_units", self.audit),
         ):

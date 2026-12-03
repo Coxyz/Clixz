@@ -145,6 +145,17 @@ class FixRoundTests(unittest.TestCase):
         (line,) = unitsys.parse_exec("ExecStart", value)
         self.assertEqual(line.argv, ("/bin/sh", "-c", "ok", ";", "curl", "evil"))
 
+    def test_argv_holding_the_terminator_text_is_kept_whole(self):
+        # The argv itself spells " ; ignore_errors=no ; ": it ends at the LAST one, before start_time=.
+        value = (
+            "{ path=/bin/sh ; argv[]=/bin/sh -c ok ; ignore_errors=no ; curl evil ; ignore_errors=no ; "
+            "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+        )
+        (line,) = unitsys.parse_exec("ExecStart", value)
+        self.assertEqual(line.argv, ("/bin/sh", "-c", "ok", ";", "ignore_errors=no", ";", "curl", "evil"))
+        two = unitsys.parse_exec("ExecStart", value + "\n" + PRE)
+        self.assertEqual(["/bin/sh", "/usr/bin/true"], [e.path for e in two])
+
     def test_invalid_utf8_is_replaced_not_raised(self):
         real = subprocess.run
         seen = {}

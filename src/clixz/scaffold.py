@@ -33,7 +33,7 @@ class CreateRequest:
 
 
 def validate_service_name(name: str) -> None:
-    if not SERVICE_NAME_RE.match(name):
+    if not SERVICE_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid service name '{name}' "
             "(lowercase letters, digits and hyphens; no leading or trailing hyphen)"

@@ -48,9 +48,11 @@ AUDIT_PROPS = STATUS_PROPS + EXEC_PROPS + (
 # no colour codes, and a PATH that holds nothing writable. Nothing is inherited from the caller.
 _ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/bin", "SYSTEMD_COLORS": "0"}
 
-# argv is anchored on the real terminator (` ; ignore_errors=yes|no ; `), not on the first " ; ":
-# an argv such as `sh -c "ok ; curl evil"` must not be cut short and hide its tail from the audit.
-_EXEC_RE = re.compile(r"\{ path=(.*?) ; argv\[\]=(.*?) ; ignore_errors=(?:yes|no) ; ")
+# argv is anchored on the real terminator, not on the first " ; ": an argv such as
+# `sh -c "ok ; curl evil"` must not be cut short and hide its tail from the audit. It runs greedily
+# up to the LAST ` ; ignore_errors=yes|no ; start_time=` of the line (one block per line: `[^\n]`),
+# so an argv that itself spells ` ; ignore_errors=no ; ` is kept whole too.
+_EXEC_RE = re.compile(r"\{ path=([^\n]*?) ; argv\[\]=([^\n]*) ; ignore_errors=(?:yes|no) ; start_time=")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 

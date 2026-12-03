@@ -22,7 +22,7 @@ import yaml
 from .config import Config
 from .policy import order_fixes
 from .rules import UNIT_RULES
-from .system import has_extended_acl, owner_ids
+from .system import acl_state, owner_ids
 
 UNIT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 SYSTEMD_UNIT_RE = re.compile(r"^[a-z0-9][a-z0-9@._-]*\.(service|timer)$")
@@ -219,6 +219,12 @@ def resolve_unit(config: Config, name: object) -> UnitDir:
 # File names that suggest a secret (spec, `unit-secret`). Only the name is
 # looked at: the file is never opened, so its content cannot leak.
 SECRET_FILE_RE = re.compile(r"^\.env$|\.key$|\.pem$|secret|token|passw", re.IGNORECASE)
+# Everything runtime.clean would strip (C0 controls, DEL, so every terminal escape too), plus what it
+# leaves: C1 controls (a terminal reads \x9b as an escape) and the invisible / bidirectional marks
+# that make a text read differently from what it holds (unitview._INVISIBLE).
+UNPRINTABLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff"
+                            r"\u00ad\u2060-\u2064\U000e0000-\U000e007f]")  # soft hyphen, joiners, tags
+ACL_UNCHECKED = "ACLs could not be checked on this host (no POSIX ACL support seen, no getfacl)"
 _LEVEL_RANK = {"error": 3, "warn": 2, "info": 1}
 _DEFAULT_LEVELS = {r.id: r.level for r in UNIT_RULES}
 
@@ -288,6 +294,13 @@ class _Auditor:
         self.owner_ids = owner_ids(self.owner)
         self.levels = config.policy.lint.levels
         self.findings: list[UnitFinding] = []
+        self.acl_unchecked = False
+
+    def acl_gap(self, path: Path) -> None:
+        """One ``unit-acl`` gap for the whole tree when ACLs could not be checked (``acl_state`` None)."""
+        if self.acl_unchecked:
+            self.add("unit-acl", path, ACL_UNCHECKED, cannot_audit=True)
+            self.acl_unchecked = False
 
     def add(self, rule: str, path: Path, message: str, fix: tuple[str, ...] | None = None, *,
             cannot_audit: bool = False) -> None:
@@ -296,6 +309,12 @@ class _Auditor:
             if not cannot_audit:  # neither checked nor fixed
                 return
             level = _DEFAULT_LEVELS[rule]  # a gap in the audit is reported whatever the rule's level
+        if UNPRINTABLE_RE.search(str(path)):
+            # A fix's path goes raw into a plan's commands, which the model reads: a name holding
+            # control or invisible characters never gets one. The operator renames it by hand.
+            fix, cannot_audit = None, True
+            message += (" — its name holds control or invisible characters: no fix is proposed, "
+                        "rename it on the host")
         self.findings.append(UnitFinding(self.unit, rule, level, str(path), message, fix, cannot_audit))
 
     def path(self, path: Path, st: os.stat_result) -> None:
@@ -315,7 +334,10 @@ class _Auditor:
             self.add("unit-owner", path, f"owner is {_owner_name(st)}, expected {self.owner}",
                      ("chown", self.owner, str(path)))
 
-        if has_extended_acl(path):
+        acl = acl_state(path)
+        if acl is None:
+            self.acl_unchecked = True  # said once, by acl_gap(), not once per file
+        elif acl:
             self.add("unit-acl", path, "carries an extended POSIX ACL", ("setfacl", "-b", str(path)))
 
         current = st.st_mode & 0o7777
@@ -385,6 +407,7 @@ def audit_files(config: Config, unit: UnitDir, scripts: set[Path] | None) -> lis
             except OSError:
                 continue  # gone since the listing
             auditor.path(path, st)
+    auditor.acl_gap(unit.path)
     return auditor.findings
 
 
@@ -401,6 +424,7 @@ def audit_units_dir(config: Config) -> list[UnitFinding]:
     except OSError:
         return []
     auditor.path(path, st)
+    auditor.acl_gap(path)
     return auditor.findings
 
 

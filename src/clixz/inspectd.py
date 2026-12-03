@@ -55,7 +55,7 @@ def _container(req: dict, *, required: bool = True) -> str | None:
     value = req.get("name")
     if value is None and not required:
         return None
-    if not isinstance(value, str) or not runtime.CONTAINER_RE.match(value):
+    if not isinstance(value, str) or not runtime.CONTAINER_RE.fullmatch(value):
         raise RequestError(f"invalid container name: {value!r}")
     return value
 

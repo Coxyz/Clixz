@@ -43,8 +43,9 @@ from clixz.units import (
     read_logs_flag,
     resolve_unit,
 )
-from clixz.unitsys import DpkgUnavailable, ExecLine, SystemdUnavailable
-from clixz.unitview import status_payload
+from clixz.unitsys import DpkgUnavailable, ExecLine, SystemdUnavailable, parse_show
+from clixz.unitview import block, status_payload
+from clixz.unitview import text as view_text
 
 VALID = """\
 name: boxyz-networks
@@ -372,7 +373,7 @@ class FileAuditTests(TmpCase):
     def setUp(self) -> None:
         super().setUp()
         # getfacl is absent on macOS and may see a CI tmpdir's ACL on Linux: decide it here.
-        patcher = mock.patch("clixz.units.has_extended_acl", return_value=False)
+        patcher = mock.patch("clixz.units.acl_state", return_value=False)
         self.acl = patcher.start()
         self.addCleanup(patcher.stop)
         self.folder = _make(self.root, "boxyz-networks")
@@ -400,6 +401,29 @@ class FileAuditTests(TmpCase):
 
     def test_clean_tree_no_finding(self) -> None:
         self.assertEqual(self._audit(), [])
+
+    def test_a_path_with_control_characters_gets_no_fix(self) -> None:
+        # A fix's path goes raw into a plan's commands, which the model reads: a name that
+        # runtime.clean would alter (or a C1 / bidi mark) is reported as unauditable, never fixed.
+        for name in ("evil\x1b[2J.txt", "bell\x07.txt", "new\nline.txt", "c1\x9b.txt", "bidi\u202e.txt",
+                     "shy\u00ad.txt", "joiner\u2060.txt", "invisible\u2064.txt", "tag\U000e0041.txt",
+                     "tag-end\U000e007f.txt"):
+            path = self.folder / name
+            path.write_text("x")
+            os.chmod(path, 0o666)
+            with self.subTest(name=name):
+                found = [f for f in self._audit() if f.path == str(path)]
+                self.assertEqual(["unit-mode"], [f.rule for f in found])
+                self.assertIsNone(found[0].fix)
+                self.assertTrue(found[0].cannot_audit)
+            path.unlink()
+        # A plain name keeps its fix.
+        plain = self.folder / "plain.txt"
+        plain.write_text("x")
+        os.chmod(plain, 0o666)
+        [found] = self._by(self._audit(), "unit-mode", plain)
+        self.assertEqual(("chmod", "0644", str(plain)), found.fix)
+        self.assertFalse(found.cannot_audit)
 
     def test_wrong_owner(self) -> None:
         owner = _root_owner()
@@ -644,7 +668,7 @@ class SystemdAuditTests(TmpCase):
         super().setUp()
         # One decision for both the file audit and the Exec-target writability check.
         self.acl = mock.Mock(return_value=False)
-        for target in ("clixz.units.has_extended_acl", "clixz.unitaudit.has_extended_acl"):
+        for target in ("clixz.units.acl_state", "clixz.unitaudit.acl_state"):
             patcher = mock.patch(target, new=self.acl)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1109,6 +1133,33 @@ class SystemdAuditTests(TmpCase):
             with self.subTest(last=last, mono=mono):
                 self.assertNotIn("unit-timer-late", self._rules(self._report()))
 
+    def test_elapsed_one_shot_timer_is_not_late(self) -> None:
+        # A one-shot timer (OnBootSec= alone, OnActiveSec=…) stays active/elapsed with nothing
+        # scheduled, by design: "no next run" is not lateness there.
+        self._unit("timer")
+        timer = self._show("x.timer")
+        timer.update(NextElapseUSecRealtime="", NextElapseUSecMonotonic="",
+                     TimersMonotonic="{ OnBootUSec=30s ; next_elapse=0 ; }", TimersCalendar="",
+                     SubState="elapsed")
+        self.assertNotIn("unit-timer-late", self._rules(self._report()))
+        timer["SubState"] = "waiting"
+        self.assertIn("unit-timer-late", self._rules(self._report()))
+
+    def test_boxyz_timer_output_is_not_late(self) -> None:
+        # Verbatim `systemctl show` of a Boxyz timer (systemd 252): a monotonic next elapse only,
+        # NextElapseUSecRealtime empty, two TimersMonotonic lines.
+        self._unit("timer")
+        verbatim = parse_show(
+            "TimersMonotonic={ OnUnitActiveUSec=30s ; next_elapse=2h 1.638699s }\n"
+            "TimersMonotonic={ OnBootUSec=30s ; next_elapse=30s }\n"
+            "NextElapseUSecRealtime=\n"
+            "NextElapseUSecMonotonic=2h 1.638699s\n"
+            "ActiveState=active\n"
+            "SubState=waiting\n"
+            f"LastTriggerUSec={_stamp(self.now - 5)}\n")
+        self._show("x.timer").update(verbatim, TimersCalendar="")
+        self.assertNotIn("unit-timer-late", self._rules(self._report()))
+
     def test_parse_duration_and_timestamp(self) -> None:
         for text, seconds in (("30s", 30), ("1min 30s", 90), ("1h", 3600), ("2d", 172800),
                               ("500ms", 0.5), ("1w 1d", 691200), ("1h 2min 3.5s", 3723.5)):
@@ -1277,6 +1328,24 @@ class SystemdAuditTests(TmpCase):
                               dpkg=dpkg, local_dirs=(), now=self.now, root_ids=self.root_ids)
         host = reports[-1]
         self.assertEqual([(f.rule, f.level) for f in host.findings], [("unit-stray", "info")])
+
+    def test_a_unit_ignore_entry_never_hides_a_host_wide_finding(self) -> None:
+        # `unit: backup` speaks of the unit folder backup, not of /usr/local/bin/backup: a stray is
+        # silenced by units.stray_ignore only, and the units dir itself by nothing of ignore.yaml.
+        self._unit()
+        local_bin = self.root / "bin"
+        local_bin.mkdir()
+        (local_bin / "backup").write_text("x")
+        os.chmod(self.units, 0o775)
+        self.ignores = (Ignore(service=None, unit="backup", rules=("unit-stray",), reason="r"),
+                        Ignore(service=None, unit="units", rules=("unit-mode",), reason="r"))
+        reports = audit_units(self._config(), self.fake, etc_dir=self.etc, dpkg=mock.Mock(return_value=set()),
+                              local_dirs=(local_bin,), now=self.now, root_ids=self.root_ids)
+        host = reports[-1]
+        self.assertIn(("unit-stray", str(local_bin / "backup")), [(f.rule, f.path) for f in host.findings])
+        self.assertIn(("unit-mode", str(self.units)), [(f.rule, f.path) for f in host.findings])
+        self.assertEqual([], host.ignored)
+        self.assertNotIn("ignore.yaml", " ".join(f.message for f in host.findings if f.rule == "unit-stray"))
         self.assertEqual(host.ignored, [])
 
     def test_descriptor_and_no_descriptor_findings(self) -> None:
@@ -1410,6 +1479,118 @@ class SystemdAuditTests(TmpCase):
         self.assertEqual(row["restarts"], "2")
         self.assertEqual(row["findings"], {"error": 1, "warn": 0, "info": 0})
         self.assertEqual(row["worst"], "error")
+
+    def test_next_trigger_from_a_monotonic_elapse(self) -> None:
+        # Realtime empty, monotonic set (a timer of OnUnitActiveSec=): the wall-clock time is
+        # boot time (now - uptime) plus the monotonic value, formatted like systemd's realtime.
+        self._unit("timer")
+        self._show("x.timer").update(NextElapseUSecRealtime="", NextElapseUSecMonotonic="2h 1.638699s")
+        config = self._config()
+        unit = resolve_unit(config, "x")
+        report = audit_unit(config, unit, self.fake, now=self.now, etc_dir=self.etc, root_ids=self.root_ids)
+        status = unit_status(unit, self.fake)
+        now, uptime = 1_800_000_000.0, 7000.0
+        row = unit_summary(report, status, now=now, uptime=lambda: uptime)
+        expected = time.strftime("%a %Y-%m-%d %H:%M:%S %Z", time.localtime(now - uptime + 7201.638699))
+        self.assertEqual(expected, row["next_trigger"])
+        # No uptime (not Linux, /proc unreadable): left empty, never guessed.
+        self.assertEqual("", unit_summary(report, status, now=now, uptime=lambda: None)["next_trigger"])
+        # A realtime value wins, as it is.
+        self._show("x.timer")["NextElapseUSecRealtime"] = "Wed 2026-12-02 11:45:00 CET"
+        row = unit_summary(report, unit_status(unit, self.fake), now=now, uptime=lambda: uptime)
+        self.assertEqual("Wed 2026-12-02 11:45:00 CET", row["next_trigger"])
+
+    def test_next_trigger_out_of_range_is_empty(self) -> None:
+        # A monotonic value too large for the platform's time conversion: empty, never a crash.
+        self._unit("timer")
+        self._show("x.timer").update(NextElapseUSecRealtime="", NextElapseUSecMonotonic="99999999999999y")
+        config = self._config()
+        unit = resolve_unit(config, "x")
+        report = audit_unit(config, unit, self.fake, now=self.now, etc_dir=self.etc, root_ids=self.root_ids)
+        row = unit_summary(report, unit_status(unit, self.fake), now=1_800_000_000.0, uptime=lambda: 7000.0)
+        self.assertEqual("", row["next_trigger"])
+
+    def test_an_uncheckable_acl_above_an_exec_target_is_never_clean(self) -> None:
+        # acl_state None (EACCES…) on a parent of an Exec target: unknown, not "no ACL". It is said
+        # through the one "ACLs could not be checked" gap of the audit.
+        self._unit()
+        units = str(self.units)
+        self.acl.side_effect = lambda p: False if str(p) == units or str(p).startswith(units + "/") else None
+        found = [f for f in self._report().findings if f.rule == "unit-acl"]
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].cannot_audit)
+        self.assertIn("ACLs could not be checked", found[0].message)
+        # And the primitive itself reports it to its caller.
+        unknown = mock.Mock()
+        writable_by_non_root(self.folder / "run.sh", inside=self.folder, root_uid=self.root_ids[0],
+                             root_gid=self.root_ids[1], on_acl_unknown=unknown)
+        unknown.assert_called()
+        self.acl.side_effect = None
+        self.acl.return_value = False
+        self.assertEqual([], [f for f in self._report().findings if f.rule == "unit-acl"])
+
+    def test_acls_that_cannot_be_checked_give_one_finding_per_audit(self) -> None:
+        self._unit()
+        self._unit(name="y")
+        self.acl.return_value = None
+        reports = audit_units(self._config(), self.fake, etc_dir=self.etc, dpkg=mock.Mock(return_value=set()),
+                              local_dirs=(), now=self.now, root_ids=self.root_ids)
+        found = [f for r in reports for f in r.findings if f.rule == "unit-acl"]
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].cannot_audit)
+        self.assertIsNone(found[0].fix)
+        self.assertIn("ACLs could not be checked", found[0].message)
+        # One unit on its own: still one, in its report.
+        found = [f for f in self._report().findings if f.rule == "unit-acl"]
+        self.assertEqual(1, len(found), found)
+
+
+class ViewTextTests(unittest.TestCase):
+    def test_invisible_marks_are_removed(self) -> None:
+        # Soft hyphen, word joiner and invisible operators, Unicode tags (which can spell hidden
+        # ASCII text): none reaches the model.
+        for mark in ("­", "⁠", "⁢", "⁤", "\U000e0000", "\U000e0041", "\U000e007f"):
+            with self.subTest(mark=hex(ord(mark))):
+                self.assertEqual("ab", view_text(f"a{mark}b"))
+                self.assertEqual("a\nb", block(f"a{mark}\nb"))
+
+
+class AclStateTests(unittest.TestCase):
+    """ACL detection: xattrs on Linux (no process per file), getfacl elsewhere, None if neither."""
+
+    def test_linux_reads_the_acl_xattrs_without_a_process(self) -> None:
+        from clixz import system
+        for names, expected in ((["user.x", "system.posix_acl_access"], True),
+                                (["system.posix_acl_default"], True),
+                                (["user.x", "security.selinux"], False), ([], False)):
+            listxattr = mock.Mock(return_value=names)
+            with mock.patch.object(system.sys, "platform", "linux"), \
+                    mock.patch.object(system.os, "listxattr", listxattr, create=True), \
+                    mock.patch.object(system.subprocess, "run") as run:
+                self.assertEqual(expected, system.acl_state(Path("/x")), names)
+            listxattr.assert_called_once_with(Path("/x"), follow_symlinks=False)
+            run.assert_not_called()
+
+    def test_linux_filesystem_without_xattrs_has_no_acl(self) -> None:
+        import errno
+
+        from clixz import system
+        for code, expected in ((errno.ENOTSUP, False), (errno.ENOENT, False), (errno.EACCES, None)):
+            listxattr = mock.Mock(side_effect=OSError(code, "x"))
+            with mock.patch.object(system.sys, "platform", "linux"), \
+                    mock.patch.object(system.os, "listxattr", listxattr, create=True):
+                self.assertIs(expected, system.acl_state(Path("/x")), code)
+
+    def test_elsewhere_getfacl_or_nothing(self) -> None:
+        from clixz import system
+        with mock.patch.object(system.sys, "platform", "darwin"), \
+                mock.patch.object(system.shutil, "which", return_value=None):
+            self.assertIsNone(system.acl_state(Path("/x")))
+        with mock.patch.object(system.sys, "platform", "darwin"), \
+                mock.patch.object(system.shutil, "which", return_value="/usr/bin/getfacl"), \
+                mock.patch.object(system, "has_extended_acl", return_value=True) as getfacl:
+            self.assertTrue(system.acl_state(Path("/x")))
+        getfacl.assert_called_once_with(Path("/x"))
 
 
 if __name__ == "__main__":

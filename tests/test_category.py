@@ -93,9 +93,11 @@ class PlanTests(unittest.TestCase):
         self.assertFalse((self.dir / "tree" / "media").exists())
 
     def test_refusals(self) -> None:
-        for name in ("apps", "Media", "../x", ".archive", "a/b", "-x"):
+        for name in ("apps", "Media", "../x", ".archive", "a/b", "-x", "media\n"):
             with self.assertRaises(ValueError, msg=name):
                 plan_add(self.config, self.source, name, "root")
+        with self.assertRaises(ValueError):  # `$` alone would accept the trailing newline
+            plan_add(self.config, self.source, "media", "root\n")
         with self.assertRaises(ValueError):
             plan_add(self.config, None, "media", "root")
 

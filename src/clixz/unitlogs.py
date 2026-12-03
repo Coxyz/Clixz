@@ -11,6 +11,7 @@ names that passed ``SYSTEMD_UNIT_RE`` after ``-u``.
 from __future__ import annotations
 
 import subprocess
+import threading
 
 from . import runtime
 from .config import Config
@@ -18,6 +19,12 @@ from .units import UNIT_NAME_RE, read_logs_flag
 
 JOURNALCTL = "/usr/bin/journalctl"
 TIMEOUT = 30
+# What is read of journalctl's output, at most. Every line the answer can hold fits: MAX_TAIL lines
+# of MAX_LINE characters of at most 4 bytes in UTF-8 (8 MB). Past it lines are longer than shown
+# anyway, and clixz-inspect must not hold an unbounded output in memory: the oldest bytes are
+# dropped (the tail is what was asked for) and the answer marked truncated.
+MAX_JOURNAL_BYTES = runtime.MAX_TAIL * runtime.MAX_LINE * 4
+_CHUNK = 64 * 1024
 # Fixed: nothing of the caller's, nor of the account's, environment reaches journalctl.
 ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/bin", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": ""}
 
@@ -32,10 +39,72 @@ def _opt_in(config: Config, name: str) -> str:
             f"with `logs: true` in {config.units.dir}/{name}/unit.yaml")
 
 
+def _kill(proc) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass  # already gone
+
+
+def _read_journal(argv: list[str], popen) -> tuple[bytes, bool]:
+    """The LAST ``MAX_JOURNAL_BYTES`` of journalctl's stdout, and whether older bytes were dropped.
+
+    Read in chunks into a rolling buffer, never held whole: the tail is what was asked for, so the
+    oldest bytes go first, and the partial line they leave at the start is dropped. A timer kills
+    the process after ``TIMEOUT``. Any failure is LogsRefused("journal unavailable"), with no output,
+    and the child is always reaped.
+    """
+    try:
+        proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, env=ENV)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise LogsRefused("journal unavailable") from None
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        _kill(proc)
+
+    timer = threading.Timer(TIMEOUT, expire)
+    timer.daemon = True
+    timer.start()
+    buffer = bytearray()
+    cut = False
+    try:
+        while True:
+            chunk = proc.stdout.read(_CHUNK)
+            if not chunk:
+                break
+            buffer += chunk
+            if len(buffer) > MAX_JOURNAL_BYTES:
+                cut = True
+                del buffer[:len(buffer) - MAX_JOURNAL_BYTES]
+        returncode = proc.wait(timeout=TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        _kill(proc)
+        try:
+            proc.wait(timeout=5)  # reaped: no zombie left in clixz-inspect
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise LogsRefused("journal unavailable") from None
+    finally:
+        timer.cancel()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if expired.is_set() or returncode != 0:
+        raise LogsRefused("journal unavailable")
+    data = bytes(buffer)
+    if cut:
+        data = data[data.find(b"\n") + 1:]  # no half line where the oldest bytes were dropped
+    return data, cut
+
+
 def unit_logs(config: Config, name: object, *, tail: object = None, since: object = None,
-              run=None, binary: str = JOURNALCTL) -> dict:
-    # `run` defaults to subprocess.run, looked up at call time so a test can patch it.
-    run = run or subprocess.run
+              popen=None, binary: str = JOURNALCTL) -> dict:
+    # `popen` defaults to subprocess.Popen, looked up at call time so a test can patch it.
+    popen = popen or subprocess.Popen
     if not isinstance(name, str) or not UNIT_NAME_RE.fullmatch(name):
         raise LogsRefused(f"invalid unit name: {name!r}"[:200])
     try:
@@ -58,13 +127,9 @@ def unit_logs(config: Config, name: object, *, tail: object = None, since: objec
     if since_s is not None:
         argv += ["--since", f"-{since_s}s"]
     argv += ["-o", "short-iso", "--no-pager", "-q"]
-    try:
-        done = run(argv, capture_output=True, timeout=TIMEOUT, check=False, env=ENV)
-    except (OSError, subprocess.SubprocessError):
-        # The type of failure only: neither the output nor an error text is passed on.
-        raise LogsRefused("journal unavailable") from None
-    if done.returncode != 0:
-        raise LogsRefused("journal unavailable")
-    text = done.stdout.decode("utf-8", errors="replace") if isinstance(done.stdout, bytes) else ""
-    view = runtime.bounded_lines(text, runtime.Redactor(None))
+    # Neither the output nor an error text is passed on when journalctl fails.
+    data, cut = _read_journal(argv, popen)
+    view = runtime.bounded_lines(data.decode("utf-8", errors="replace"), runtime.Redactor(None))
+    if cut:
+        view["truncated"] = True
     return {"ok": True, "name": name, "units": list(units), "tail": tail_n, "since": since_s, **view}

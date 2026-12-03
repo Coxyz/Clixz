@@ -22,7 +22,7 @@ DOCKERFILE_NAME = "Dockerfile"
 
 
 def validate_image_name(name: str) -> None:
-    if not IMAGE_NAME_RE.match(name):
+    if not IMAGE_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid image name '{name}' "
             "(alphanumeric, '.', '-', '_', no leading/trailing punctuation)"

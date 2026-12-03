@@ -245,6 +245,20 @@ class UnitsConfigTests(unittest.TestCase):
         a, b = UnitsConfig(), UnitsConfig()
         self.assertIsNot(a.rules, b.rules)
 
+    def test_rules_are_immutable(self) -> None:
+        # Frozen dataclass, frozen content: a caller cannot loosen a rule after validation.
+        units = UnitsConfig(rules={"dir": "755", "script": "755", "file": "644"})
+        with self.assertRaises(TypeError):
+            units.rules["file"] = "666"  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            UnitsConfig().rules["dir"] = "777"  # type: ignore[index]
+        source = {"dir": "755", "script": "755", "file": "644"}
+        copied = UnitsConfig(rules=source)
+        source["file"] = "666"   # nor through the dict it was built from
+        self.assertEqual("644", copied.rules["file"])
+        self.assertEqual(UnitsConfig(), copied)
+        self.assertEqual(UnitsConfig(), UnitsConfig(rules=dict(UnitsConfig().rules)))
+
     def test_validate_config_accepts_the_section(self) -> None:
         self.assertEqual([], validate_config(_v2() | {"units": {"dir": "/opt/units"}}))
 

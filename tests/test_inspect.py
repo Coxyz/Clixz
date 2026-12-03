@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from clixz import daemon, inspectd, runtime
+from clixz import daemon, inspectd, runtime, unitlogs
 from clixz.config import Config, UnitsConfig, parse_config, validate_config
 from clixz.docker_api import DockerClient, NotFound, demux
 from clixz.hoststat import host_status
@@ -133,7 +135,7 @@ class InspectTests(unittest.TestCase):
 
     def test_a_container_name_cannot_reach_another_path(self) -> None:
         for name in ("../../images/json", "atuin/../x", "atuin?all=1", "", " atuin", "-atuin",
-                     "a" * 129, 42, None, ["atuin"]):
+                     "a" * 129, 42, None, ["atuin"], "atuin\n"):
             answer = self.ask(cmd="container", name=name)
             self.assertFalse(answer["ok"], name)
             self.assertIn("invalid container name", answer["error"])
@@ -240,6 +242,36 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(["client_secret=[masqué]"], answer["lines"])
 
 
+class _Pipe(io.BytesIO):
+    """A stdout pipe whose close is recorded, not done: a test can still ask how much was read."""
+
+    def close(self) -> None:
+        self.was_closed = True
+
+
+class FakeJournal:
+    """A journalctl process: its stdout is read in chunks, ``kill`` ends a hanging read."""
+
+    def __init__(self, out: bytes = b"", returncode: int = 0, hang: bool = False) -> None:
+        self.stdout = _Pipe(out)
+        self.returncode = returncode
+        self.hang = hang
+        self.killed = threading.Event()
+        if hang:
+            self.stdout.read = self._hanging_read  # type: ignore[method-assign]
+
+    def _hanging_read(self, size: int = -1) -> bytes:
+        self.killed.wait(5)
+        return b""
+
+    def kill(self) -> None:
+        self.killed.set()
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
 class UnitLogsTests(unittest.TestCase):
     """``unit-logs``: the journal of a host unit, only for a descriptor that says ``logs: true``."""
 
@@ -248,7 +280,7 @@ class UnitLogsTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.config = Config(root_dir=Path("/srv/docker"), categories={}, units=UnitsConfig(dir=self.root))
-        self.run_ = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b"", stderr=b""))
+        self.run_ = mock.Mock(return_value=FakeJournal())
 
     def unit(self, logs: str | None = "true", name: str = "x") -> None:
         folder = self.root / name
@@ -260,18 +292,19 @@ class UnitLogsTests(unittest.TestCase):
             f"name: {name}\nkind: timer\nunits: [x.service, x.timer]\n{extra}")
 
     def call(self, name: object = "x", **kw) -> dict:
-        return unit_logs(self.config, name, run=self.run_, **kw)
+        return unit_logs(self.config, name, popen=self.run_, **kw)
 
     def test_argv(self) -> None:
         self.unit()
-        self.run_.return_value = subprocess.CompletedProcess([], 0, stdout=b"a\nb\n", stderr=b"")
+        self.run_.return_value = FakeJournal(b"a\nb\n")
         answer = self.call(tail=50, since=3600)
         self.assertEqual(["/usr/bin/journalctl", "-u", "x.service", "-u", "x.timer", "-n", "50",
                           "--since", "-3600s", "-o", "short-iso", "--no-pager", "-q"],
                          self.run_.call_args.args[0])
         kwargs = self.run_.call_args.kwargs
         self.assertFalse(kwargs.get("shell", False))
-        self.assertEqual(30, kwargs["timeout"])
+        self.assertEqual(subprocess.PIPE, kwargs["stdout"])
+        self.assertEqual(30, unitlogs.TIMEOUT)
         self.assertEqual({"LC_ALL": "C", "PATH": "/usr/bin:/bin", "SYSTEMD_COLORS": "0",
                           "SYSTEMD_PAGER": ""}, kwargs["env"])
         self.assertEqual(("x", ["x.service", "x.timer"], 50, 3600, ["a", "b"]),
@@ -327,22 +360,58 @@ class UnitLogsTests(unittest.TestCase):
 
     def test_journal_failures_say_nothing_of_the_output(self) -> None:
         self.unit()
-        for outcome in (subprocess.CompletedProcess([], 1, stdout=b"SECRET-OUT", stderr=b"SECRET-ERR"),
-                        subprocess.TimeoutExpired("journalctl", 30, output=b"SECRET-OUT"),
+        hanging = FakeJournal(b"", hang=True)
+        for outcome in (FakeJournal(b"SECRET-OUT", returncode=1), hanging,
                         FileNotFoundError("SECRET-PATH"), PermissionError("SECRET-PATH")):
             with self.subTest(outcome=type(outcome).__name__):
-                run = mock.Mock(side_effect=outcome) if isinstance(outcome, Exception) \
+                popen = mock.Mock(side_effect=outcome) if isinstance(outcome, Exception) \
                     else mock.Mock(return_value=outcome)
-                with self.assertRaises(LogsRefused) as ctx:
-                    unit_logs(self.config, "x", run=run)
+                with mock.patch.object(unitlogs, "TIMEOUT", 0.05), self.assertRaises(LogsRefused) as ctx:
+                    unit_logs(self.config, "x", popen=popen)
                 self.assertIn("journal unavailable", str(ctx.exception))
                 self.assertNotIn("SECRET", str(ctx.exception))
+        self.assertTrue(hanging.killed.is_set())   # the timeout kills journalctl
+
+    def test_overflow_keeps_the_most_recent_bytes_and_is_marked(self) -> None:
+        # journalctl's output is never buffered whole: a rolling buffer keeps the LAST cap bytes
+        # (the tail is what was asked for), without a half line at its start.
+        self.unit()
+        journal = FakeJournal(b"".join(b"line %05d\n" % i for i in range(1000)))   # 11000 bytes
+        self.run_.return_value = journal
+        with mock.patch.object(unitlogs, "MAX_JOURNAL_BYTES", 1000), \
+                mock.patch.object(unitlogs, "_CHUNK", 64):
+            answer = self.call()
+        self.assertTrue(answer["truncated"])
+        self.assertEqual("line 00999", answer["lines"][-1])
+        self.assertLessEqual(len(answer["lines"]), 1000 // 11)
+        self.assertTrue(all(len(line) == 10 and line.startswith("line ") for line in answer["lines"]),
+                        answer["lines"][:2])
+        # Exactly at the cap: complete, not killed.
+        journal = FakeJournal(b"x" * 999 + b"\n")
+        self.run_.return_value = journal
+        with mock.patch.object(unitlogs, "MAX_JOURNAL_BYTES", 1000):
+            answer = self.call()
+        self.assertFalse(journal.killed.is_set())
+        self.assertFalse(answer["truncated"])
+
+    def test_a_read_error_kills_and_reaps_journalctl(self) -> None:
+        self.unit()
+        journal = FakeJournal(b"x\n")
+        events: list[str] = []
+        journal.stdout.read = mock.Mock(side_effect=OSError("SECRET"))  # type: ignore[method-assign]
+        journal.kill = lambda: events.append("kill")  # type: ignore[method-assign]
+        journal.wait = lambda timeout=None: events.append(f"wait {timeout}") or -9  # type: ignore
+        self.run_.return_value = journal
+        with self.assertRaises(LogsRefused) as ctx:
+            self.call()
+        self.assertEqual("journal unavailable", str(ctx.exception))
+        self.assertEqual(["kill", "wait 5"], events)   # never a zombie left behind
 
     def test_output_masked_and_bounded(self) -> None:
         self.unit()
         jwt = "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl"
         out = f"ok \x1b[31mpass\x1b[0mword=hunter22xx\nBearer {jwt}\n{'z' * 3000}\nlast\x07\n"
-        self.run_.return_value = subprocess.CompletedProcess([], 0, stdout=out.encode(), stderr=b"")
+        self.run_.return_value = FakeJournal(out.encode())
         answer = self.call()
         text = "\n".join(answer["lines"])
         for leaked in ("hunter22xx", jwt, "\x1b", "\x07"):
@@ -354,14 +423,14 @@ class UnitLogsTests(unittest.TestCase):
 
     def test_undecodable_bytes_are_replaced(self) -> None:
         self.unit()
-        self.run_.return_value = subprocess.CompletedProcess([], 0, stdout=b"caf\xe9\n", stderr=b"")
+        self.run_.return_value = FakeJournal(b"caf\xe9\n")
         self.assertEqual(["caf�"], self.call()["lines"])
         self.assertNotIn("text", self.run_.call_args.kwargs)
 
     def test_handle_unit_logs(self) -> None:
         self.unit()
         with mock.patch.object(inspectd, "DockerClient", side_effect=AssertionError("no dockerd")), \
-                mock.patch("clixz.unitlogs.subprocess.run", self.run_):
+                mock.patch("clixz.unitlogs.subprocess.Popen", self.run_):
             answer = inspectd.handle(b'{"cmd":"unit-logs","name":"x"}', self.config)
             self.assertTrue(answer["ok"], answer)
             self.assertEqual("x", answer["name"])

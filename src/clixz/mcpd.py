@@ -110,7 +110,7 @@ def _service(value: object, *, required: bool = True) -> str | None:
         return None
     # str(42) would satisfy the regex, so a non-string is refused rather than
     # coerced into something that happens to look valid.
-    if not isinstance(value, str) or not _SERVICE_RE.match(value):
+    if not isinstance(value, str) or not _SERVICE_RE.fullmatch(value):
         raise RequestError(f"invalid service name: {value!r}")
     return value
 
@@ -121,7 +121,7 @@ def _checked(req: dict, key: str, pattern: re.Pattern[str], *, required: bool) -
         if required:
             raise RequestError(f"a '{key}' is required")
         return None
-    if not isinstance(value, str) or not pattern.match(value):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
         raise RequestError(f"invalid {key}: {value!r}")
     return value
 
@@ -218,7 +218,7 @@ def build_argv(req: dict) -> list[str]:
         if cmd == "ls":
             category = req.get("category")
             if category is not None:
-                if not isinstance(category, str) or not _CATEGORY_RE.match(category):
+                if not isinstance(category, str) or not _CATEGORY_RE.fullmatch(category):
                     raise RequestError(f"invalid category name: {category!r}")
                 argv += ["--category", category]
         if cmd == "manifest":
@@ -288,7 +288,7 @@ def _inspect_payload(req: dict) -> dict:
     out: dict[str, Any] = {"cmd": cmd}
     name = req.get("name")
     if cmd in ("container", "container-logs") or (cmd == "container-stats" and name is not None):
-        if not isinstance(name, str) or not _CONTAINER_RE.match(name):
+        if not isinstance(name, str) or not _CONTAINER_RE.fullmatch(name):
             raise RequestError(f"invalid container name: {name!r}")
         out["name"] = name
     if cmd == "unit-logs":

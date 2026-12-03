@@ -287,7 +287,10 @@ units:
   `README.md` (64 KiB, control characters removed). `logs` reads the journal of
   the units the descriptor lists, and only if `unit.yaml` says `logs: true` — a
   root-owned file no plan can write, unlike `docker.logs` in `config.yaml`.
-  Over MCP the journal goes through `clixz-inspect`.
+  Over MCP the journal goes through `clixz-inspect`, which reads at most 8 MB of
+  `journalctl` output, then kills it and marks the answer `truncated`. In `ls`,
+  a timer with only a monotonic next elapse gets it as wall-clock time
+  (boot time from `/proc/uptime` + the monotonic value); empty when unknown.
 - **Fixed** (`sudo clixz unit fix [--plan]`, or the `unit-fix` plan): owner, mode
   and POSIX ACL, nothing else. A fix only **removes** bits
   (`new = current & (rule | 0o111)`): it never adds one, never touches `x`, and
@@ -314,7 +317,7 @@ units:
 | `unit-orphan` | error | still running but `LoadState=not-found`: its file or link is gone (usually `systemctl disable` of a linked unit); relink with `systemctl link` |
 | `unit-failed` | error | `failed` or `Result` other than `success` |
 | `unit-not-enabled`, `unit-dropin`, `unit-secret` | warn | see `clixz unit check` |
-| `unit-timer-late` | warn | an active timer that has not fired for 3 periods, or has no next run at all |
+| `unit-timer-late` | warn | an active timer that has not fired for 3 periods, or has no next run at all (except `elapsed`: a one-shot timer) |
 | `unit-exec-bit` | info | executable that no Exec* line targets |
 | `unit-stray` | info | a `/etc/systemd/system` unit or `/usr/local` file that no package owns and that is outside `/opt/units` |
 
@@ -328,8 +331,17 @@ ignore:
     reason: "wraps the collector with nice on purpose"
 ```
 
-A "could not audit" finding (unreadable folder, `dpkg` missing) is never
-silenced by `ignore.yaml` or `off`.
+A `unit:` entry only matches the findings of that unit folder: host-wide
+findings (the units dir itself, a folder without `unit.yaml`, a stray) are
+never matched, so `unit: backup` does not hide `/usr/local/bin/backup`. Strays
+are silenced by `units.stray_ignore` in `config.yaml` only.
+
+A "could not audit" finding (unreadable folder, `dpkg` missing, ACLs that
+cannot be checked — said once per audit) is never silenced by `ignore.yaml` or
+`off`. A path whose name holds control or invisible characters is reported that
+way too, with no fix: a fix's path would reach the model raw in a plan. A
+`unit-fix` plan over 500 commands is blocked: run `sudo clixz unit fix` on the
+host.
 
 systemd changes (`sudo clixz daemon install` renders them): `clixz-apply` gets
 `ReadWritePaths=-<units.dir>`, since `chmod` cannot be allowed without write

@@ -69,6 +69,7 @@ KEEP_EXPIRED = timedelta(hours=24)
 MAX_COMPOSE = 128 * 1024
 MAX_SERVICE_YAML = 32 * 1024
 MAX_IGNORE = 64 * 1024
+MAX_UNIT_FIXES = 500   # commands in one unit-fix plan (MCP); beyond, `sudo clixz unit fix`
 # Where the previous ignore.yaml is kept: .archive/clixz/config/updates/.
 IGNORE_ARCHIVE = ("clixz", "config")
 PLAN_ID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -122,7 +123,7 @@ class Request:
         if action not in ACTIONS:
             raise PlanError(f"unknown action {action!r} (known: {', '.join(ACTIONS)})")
         service = raw.get("service")
-        if service is not None and (not isinstance(service, str) or not SERVICE_RE.match(service)):
+        if service is not None and (not isinstance(service, str) or not SERVICE_RE.fullmatch(service)):
             raise PlanError(f"invalid service name: {service!r}")
         if service is None and action not in _SERVICELESS:
             raise PlanError(f"'{action}' needs a service")
@@ -150,7 +151,7 @@ class Request:
         if stack is not None:
             if action != "new":
                 raise PlanError("'stack' only goes with 'new'")
-            if not isinstance(stack, str) or not STACK_RE.match(stack):
+            if not isinstance(stack, str) or not STACK_RE.fullmatch(stack):
                 raise PlanError(f"invalid stack name: {stack!r}")
         return cls(action=str(action), service=service, compose=compose,
                    service_yaml=service_yaml, stack=stack, ignore=ignore, unit=unit)
@@ -569,7 +570,16 @@ def _plan_unit_fix(config: Config, request: Request, systemd: Systemd | None = N
         # str() of a KeyError quotes its message; stripping quotes would also eat the message's own.
         plan.blocked = [str(exc.args[0]) if exc.args else str(exc)]
         return plan
-    plan.commands = order_unit_fixes([fix for r in reports for fix in r.fixes])
+    except Exception as exc:  # noqa: BLE001 - compute must answer a plan, never raise
+        # The type name only: a message could carry a path or a value meant for no one.
+        plan.blocked = [f"the unit audit failed ({type(exc).__name__})"]
+        return plan
+    commands = order_unit_fixes([fix for r in reports for fix in r.fixes])
+    if len(commands) > MAX_UNIT_FIXES:
+        # A plan is shown to the model and to the operator: past this, it is no longer reviewable.
+        plan.blocked = ["too many fixes at once: run `sudo clixz unit fix` on the host"]
+        return plan
+    plan.commands = commands
     if not plan.commands:
         plan.blocked = ["nothing to fix"]
     plan.fingerprint = _digest(request.to_dict(), plan.commands)
@@ -586,7 +596,7 @@ def compute(config: Config, request: Request) -> Plan:
 # ─── store ───────────────────────────────────────────────────────────────────
 
 def _check_id(plan_id: object) -> str:
-    if not isinstance(plan_id, str) or not PLAN_ID_RE.match(plan_id):
+    if not isinstance(plan_id, str) or not PLAN_ID_RE.fullmatch(plan_id):
         raise PlanError(f"invalid plan id: {plan_id!r} (8 hexadecimal characters)")
     return plan_id
 

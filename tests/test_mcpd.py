@@ -370,6 +370,20 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(RequestError):
             build_argv({"cmd": "exec"})
 
+    def test_a_trailing_newline_is_refused(self) -> None:
+        # `$` matches before a final "\n": with .match, "x\n" passed every name check.
+        for request in ({"cmd": "show", "service": "apps/x\n"},
+                        {"cmd": "check", "service": "apps/x\n"},
+                        {"cmd": "ls", "category": "apps\n"},
+                        {"cmd": "plan", "action": "edit", "service": "apps/x\n"},
+                        {"cmd": "plan", "action": "new", "service": "apps/x", "stack": "x\n"},
+                        {"cmd": "apply", "plan_id": "0123abcd\n"},
+                        {"cmd": "container", "name": "atuin\n"},
+                        {"cmd": "container-logs", "name": "atuin\n"},
+                        {"cmd": "container-stats", "name": "atuin\n"}):
+            with self.assertRaises(RequestError, msg=request):
+                route(request)
+
     def test_no_extra_option_can_be_smuggled_through_a_request_field(self) -> None:
         argv = build_argv({"cmd": "ls", "extra": "--config /tmp/evil.yaml",
                            "config": "/tmp/evil.yaml"})

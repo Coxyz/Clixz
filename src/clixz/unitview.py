@@ -36,7 +36,8 @@ README = "README.md"
 
 # runtime.clean leaves these: C1 controls (a terminal reads \x9b as an escape) and the
 # invisible / bidirectional marks that make a text read differently from what it holds.
-_INVISIBLE = re.compile("[\x80-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+_INVISIBLE = re.compile("[\x80-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff"
+                        "\u00ad\u2060-\u2064\U000e0000-\U000e007f]")  # soft hyphen, joiners, tags
 _BREAKS = re.compile(r"[\t\n\r\x0b\x0c]+")
 
 

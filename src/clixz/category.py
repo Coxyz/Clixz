@@ -72,7 +72,7 @@ def insert_category(text: str, name: str, user: str, group: str) -> str:
 
 def _build(config: Config, source: Path | None, name: str, account: str | None,
            runner: CommandRunner) -> CategoryPlan:
-    if not CATEGORY_NAME_RE.match(name):
+    if not CATEGORY_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid category name '{name}' "
             "(lowercase letters, digits and hyphens; starts with a letter)"
@@ -83,7 +83,7 @@ def _build(config: Config, source: Path | None, name: str, account: str | None,
         raise ValueError("No config file to add the category to — create one with "
                          "`clixz config --edit` first.")
     account = account or default_account(name)
-    if not ACCOUNT_NAME_RE.match(account):
+    if not ACCOUNT_NAME_RE.fullmatch(account):
         raise ValueError(f"Invalid account name '{account}'.")
 
     new_text = insert_category(source.read_text(encoding="utf-8"), name, account, account)
